@@ -21,11 +21,11 @@
 
 조정자 1대 (포트 8000)
 ```
-bash -c "python -c 'import sys, urllib.request as u; u.urlretrieve(*sys.argv[1:])' https://raw.githubusercontent.com/yoonchan1998/gcube-lab-samples/main/render-farm/start.sh start.sh && bash start.sh serve"
+bash -c "until timeout 30 python -c 'import sys, urllib.request as u; u.urlretrieve(*sys.argv[1:])' https://raw.githubusercontent.com/yoonchan1998/gcube-lab-samples/main/render-farm/start.sh start.sh; do sleep 5; done; bash start.sh serve"
 ```
 작업자 여러 대 (환경변수 `COORDINATOR`에 조정자의 서비스 주소)
 ```
-bash -c "python -c 'import sys, urllib.request as u; u.urlretrieve(*sys.argv[1:])' https://raw.githubusercontent.com/yoonchan1998/gcube-lab-samples/main/render-farm/start.sh start.sh && bash start.sh work"
+bash -c "until timeout 30 python -c 'import sys, urllib.request as u; u.urlretrieve(*sys.argv[1:])' https://raw.githubusercontent.com/yoonchan1998/gcube-lab-samples/main/render-farm/start.sh start.sh; do sleep 5; done; bash start.sh work"
 ```
 
 주소를 아는 사람은 누구나 쓸 수 있으니, 공개할 때는 양쪽에 같은 `FARM_TOKEN`을 정하세요.
