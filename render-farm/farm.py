@@ -1,9 +1,10 @@
 """gcube 렌더 팜: 여러 GPU가 프레임이나 장면을 나눠 만들고, 조정자가 모아 영상 한 편으로 합친다.
   조정자: python farm.py serve
   작업자: COORDINATOR=https://조정자주소 python farm.py work
+  start.sh로 켜면 설치가 끝나기 전에 화면부터 열리고, 준비된 노드부터 일을 시작한다.
   FARM_TOKEN을 두 쪽에 같은 값으로 정하면 그 값을 아는 노드와 사람만 쓸 수 있다.
 """
-import hmac, importlib.util, json, math, multiprocessing as mp, os, re, socket, subprocess, sys, tempfile, threading, time
+import hmac, importlib, importlib.util, json, math, multiprocessing as mp, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 import random, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,9 +16,25 @@ OUT = Path(os.getenv("FARM_OUT", "/tmp/farm"))
 SLOTS = int(os.getenv("SLOTS", "2"))        # GPU 1대에서 겹쳐 돌릴 렌더 수. 한쪽이 준비·저장하는 동안 다른 쪽이 GPU를 쓴다
 LOST = int(os.getenv("LOST", "15"))         # 이 시간(초) 동안 소식이 없으면 끊긴 노드로 보고 프레임을 다시 배정
 FPS = 24
-AI = os.getenv("AI", "1") != "0" and importlib.util.find_spec("diffusers") is not None   # 프롬프트 영상 기능(ai.py)
+SETUP = os.getenv("SETUP_DIR", "")          # start.sh가 설치를 마친 항목을 표시하는 폴더. 비어 있으면 다 설치된 것으로 본다
+AI = os.getenv("AI", "1") != "0" and Path(__file__).with_name("ai.py").exists() and (bool(SETUP) or importlib.util.find_spec("diffusers") is not None)   # 프롬프트 영상 기능(ai.py)
+SOURCE = os.getenv("BASE", "https://raw.githubusercontent.com/yoonchan1998/gcube-lab-samples/main/render-farm")
 SHAPES = {("high", "wide"): (1280, 720), ("high", "tall"): (720, 1280), ("fast", "wide"): (832, 480), ("fast", "tall"): (480, 832)}
 QUALITY = {"high": (.01, "ACCURATE"), "fast": (.03, "FAST")}   # 노이즈 허용치, 디노이즈 전처리
+
+
+def installed(name): return not SETUP or (Path(SETUP) / name).exists()
+
+
+def pace():
+    """받은 양을 보고 남은 시간(초)과 회선 속도(Mbps)를 어림한다."""
+    log = []
+    def see(have, whole):
+        now = time.time(); log.append((now, have))
+        while now - log[0][0] > 40: log.pop(0)
+        took, got = now - log[0][0], have - log[0][1]
+        return dict(eta=round((whole - have) * took / got), mbps=round(got * 8 / took / 1e6)) if took > 6 and got > 0 else {}
+    return see
 
 
 # ---------- 렌더 프로세스: Blender로 한 장씩 그린다 ----------
@@ -139,6 +156,11 @@ def gpu_stats():
     except (OSError, ValueError, IndexError, subprocess.SubprocessError): return None
 
 
+def gpu_name():
+    try: return subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, timeout=10).stdout.splitlines()[0].strip()
+    except (OSError, IndexError, subprocess.SubprocessError): return "GPU"
+
+
 def download(path):
     base = os.getenv("COORDINATOR", f"http://127.0.0.1:{PORT}").rstrip("/")
     with urllib.request.urlopen(urllib.request.Request(base + path, headers={"User-Agent": "farm"}), timeout=60) as f: return f.read()
@@ -146,19 +168,35 @@ def download(path):
 
 def work():
     node = os.getenv("NODE") or socket.gethostname(); tmp = Path(tempfile.mkdtemp())
-    info = dict(node=node, slots=0, ai="준비 중" if AI else "", song="", speed=0, ram=round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30, 1), home=bool(os.getenv("AFTER_BRAIN")), prog={}); held = set(); done = [0]; ctx = mp.get_context("spawn"); up = ThreadPoolExecutor(SLOTS * 2)
+    info = dict(node=node, slots=0, gpu=gpu_name(), device="SETUP", setup="", eta=None, mbps=0, ai="준비 중" if AI else "", song="", speed=0, ram=round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30, 1), home=bool(os.getenv("AFTER_BRAIN")), prog={}); held = set(); done = [0]; ctx = mp.get_context("spawn"); up = ThreadPoolExecutor(SLOTS * 2)
 
     def beat():
+        quiet = 0
         while True:
             try:
-                if "gpu" in info and call("/api/beat", dict(info, stats=gpu_stats(), held=[list(x) for x in list(held)])).get("song") and not info["song"]:
+                info["setup"] = "" if installed("3d") and installed("ai") else (Path(SETUP) / "note").read_text().strip() if (Path(SETUP) / "note").exists() else "설치 준비 중"
+                if call("/api/beat", dict(info, stats=gpu_stats(), held=[list(x) for x in list(held)])).get("song") and not info["song"]:
                     info["song"] = "준비 중"; threading.Thread(target=learn, daemon=True).start()
-            except NET as e: print("조정자 연결 대기:", e, flush=True)
+                quiet = 0
+            except NET as e:
+                if quiet % 30 == 0: print("조정자 연결 대기 (조정자가 켜지면 자동으로 이어집니다):", e, flush=True)
+                quiet += 1
             time.sleep(2)
 
     def prepare():                          # 영상 모델은 뒤에서 받는다. 그동안에도 3D 장면 렌더는 할 수 있다
-        while os.getenv("AFTER_BRAIN") and not json.loads(download("/api/state"))["ai"]["ready"]: info["ai"] = "장면 구성 AI 다음 순서"; time.sleep(5)   # 조정자는 언어 모델부터 받는다
-        try: import ai; ai.fetch("work", lambda x: info.update(ai=x)); info["song"] = "ready" if ai.has_song() and info["ram"] >= 15 else info["song"]; info["speed"] = round(ai.speed(), 1); info["ai"] = "ready"
+        see = pace()
+        def tell(text, have=None, whole=None):
+            info["ai"] = text
+            if have is not None: info.update(see(have, whole)); info["speed"] = max(info["speed"], info["mbps"] / 8)
+        while os.getenv("AFTER_BRAIN"):                                    # 조정자는 언어 모델부터 받는다
+            try:
+                if json.loads(download("/api/state"))["ai"]["ready"]: break
+            except NET: pass
+            info["ai"] = "장면 구성 AI 다음 순서"; time.sleep(3)
+        try:
+            import ai; ai.fetch("work", tell); info.update(eta=0, ai="AI 라이브러리 설치 마무리 중")
+            while not installed("ai"): time.sleep(1)
+            info["song"] = "ready" if ai.has_song() and info["ram"] >= 15 else info["song"]; info["ai"] = "ready"
         except Exception as e: info["ai"] = f"실패: {str(e)[:150]}"; print("영상 모델 준비 실패:", e, flush=True)
 
     def heat():                             # 쉬는 동안 영상 모델을 RAM에 올려 둔다. 조정자는 언어 모델이 RAM을 쓰므로 뺀다
@@ -170,7 +208,7 @@ def work():
                 while done[0] == was: time.sleep(2)
 
     def learn():                            # 조정자가 고른 작업자 한 대만 배경음악 모델을 받는다
-        try: import ai; ai.fetch("song", lambda x: info.update(song=x)); info["song"] = "ready"
+        try: import ai; ai.fetch("song", lambda x, *_: info.update(song=x)); info["song"] = "ready"
         except Exception as e: info["song"] = "실패"; print("배경음악 모델 준비 실패:", e, flush=True)
 
     def giveup(t, why=""):
@@ -202,12 +240,14 @@ def work():
             if kind == "scene": info.update(got); info["slots"] += 1
             print(f"준비 완료: {node} #{slot} / {kind} / {info['gpu']} / {info['device']}", flush=True)
 
-        t = None; switch_to = "scene"
+        t = None; switch_to = None; checked = False; broken = 0
         while True:
             try:
                 switch(switch_to)
-                if slot and info["device"] == "CPU": switch(None); return      # CPU는 겹쳐 돌려도 이득이 없다
                 while True:
+                    if not checked and installed("3d") and (not slot or info["device"] != "SETUP"):      # 설치가 끝나면 렌더러를 띄워 GPU를 확인한다
+                        checked = True; switch_to = "scene"; switch("scene")
+                        if slot and info["device"] == "CPU": switch(None); return      # CPU는 겹쳐 돌려도 이득이 없다
                     try: t = call("/api/claim", dict(node=node, slot=slot, home=bool(os.getenv("AFTER_BRAIN"))))
                     except NET: t = None; time.sleep(2); continue
                     if "prep" in t: switch_to = "clip" if slot == 0 and info["ai"] == "ready" and not (t["prep"] == "plan" and os.getenv("AFTER_BRAIN")) else None; t = None; switch(switch_to); time.sleep(1); continue
@@ -227,6 +267,9 @@ def work():
             except (EOFError, OSError) as e:
                 print(f"작업 프로세스 #{slot}가 멈춰 다시 시작합니다: {e!r}", flush=True)
                 if run["kind"] == "scene": info["slots"] -= 1
+                elif switch_to == "scene":
+                    broken += 1
+                    if broken > 2: switch_to = None; info.update(device="NONE" if info["device"] == "SETUP" else info["device"], note="3D 렌더러가 켜지지 않음")      # 3D가 안 되어도 영상 생성은 계속한다
                 if run["p"]: run["p"].kill()
                 run.update(kind=None, p=None, conn=None); info["prog"] = {}
                 if t: giveup(t, "작업 프로세스가 멈춤"); t = None
@@ -242,23 +285,26 @@ def work():
 
 # ---------- 조정자: 프레임을 나눠 주고 모은다 ----------
 lock = threading.Lock()
-nodes, job = {}, None; BORN = time.time()                        # 음악 담당은 모든 노드가 인사할 시간을 준 뒤에 고른다
+nodes, job, wish = {}, None, None; BORN = time.time()                        # 음악 담당은 모든 노드가 인사할 시간을 준 뒤에 고른다
 try: history = json.loads((OUT / "history.json").read_text())
 except (OSError, ValueError): history = []
 
 
-brain = dict(conn=None, ready=False, warm=False, idle=0.0, song=None, note="준비 중" if AI else "")        # 장면을 구성하는 AI
+brain = dict(conn=None, ready=False, warm=False, idle=0.0, song=None, eta=None, mbps=0, note="준비 중" if AI else "")        # 장면을 구성하는 AI
 
 
 def think():                                # 장면 구성 프로세스를 띄우고 상태를 받아 적는다
     import ai
+    see = pace()
     while True:
         conn, child = mp.get_context("spawn").Pipe(); p = mp.get_context("spawn").Process(target=ai.director, args=(child,), daemon=True); p.start(); child.close()
         try:
             while True:
                 m = conn.recv()
-                if m[0] == "say": brain["note"] = m[1]
-                elif m[0] == "ready": brain.update(conn=conn, ready=True, warm=False, note="")
+                if m[0] == "say":
+                    brain["note"] = m[1]
+                    if m[2] is not None: brain.update(see(m[2], m[3]))
+                elif m[0] == "ready": brain.update(conn=conn, ready=True, warm=False, note="", eta=0)
                 elif m[0] in ("warm", "cool"): brain["warm"] = m[0] == "warm"
                 else: planned(m); brain["warm"] = False
         except (EOFError, OSError):
@@ -268,9 +314,17 @@ def think():                                # 장면 구성 프로세스를 띄�
 def busy(): return job is not None and job["state"] in ("plan", "run", "merge")
 
 
-def rest():                                 # 일이 없으면 언어 모델을 미리 올려 두고, 렌더가 시작되면 내린다
+def able(): return brain["ready"] and any(usable(x, True) for x in list(nodes))      # 영상을 만들기 시작할 수 있는지
+
+
+def rest():                                 # 예약한 영상을 시작한다. 일이 없으면 언어 모델을 미리 올려 두고, 렌더가 시작되면 내린다
+    global wish
     while True:
         time.sleep(1)
+        if wish and able() and not busy():
+            b, wish = wish, None
+            try: start(b)
+            except ValueError as e: print("예약한 영상을 시작하지 못함:", e, flush=True)
         with lock:
             if busy(): brain["idle"] = time.time()
             if brain["ready"] and not brain["warm"] and time.time() - brain["idle"] > 4 and not busy(): brain["warm"] = True; brain["conn"].send("warm")
@@ -290,14 +344,17 @@ def planned(m):
 def tuned(q, wav):
     if wav[:4] != b"RIFF": raise ValueError("소리가 아님")
     with lock:
-        if job and str(job["id"]) == q["job"][0] and job.get("music") == "wait": (OUT / "music.wav").write_bytes(wav); job["music"] = "done"
+        if not job or str(job["id"]) != q["job"][0] or job.get("music") != "wait": return
+        (OUT / "music.wav").write_bytes(wav); job["music"] = "done"; late = job if job["state"] == "done" else None
+    if late: finish(late)                    # 영상이 먼저 끝났으면 소리만 입힌다
 
 
 def alive(name): return name in nodes and time.time() - nodes[name]["seen"] < LOST
 
 
-def usable(name):       # GPU 노드가 하나라도 있으면, GPU를 못 잡아 CPU로 떨어진 노드는 뺀다(한 장이 너무 오래 걸려 전체가 늦어진다)
-    return alive(name) and (nodes[name]["device"] != "CPU" or all(n["device"] == "CPU" for x, n in nodes.items() if alive(x)))
+def usable(name, clip=False):       # GPU 노드가 하나라도 있으면, GPU를 못 잡아 CPU로 떨어진 노드는 뺀다(한 장이 너무 오래 걸려 전체가 늦어진다)
+    if not alive(name) or (nodes[name]["ai"] != "ready" if clip else nodes[name]["device"] in ("SETUP", "NONE")): return False
+    return nodes[name]["device"] != "CPU" or all(n["device"] == "CPU" for x, n in nodes.items() if alive(x))
 
 
 def beat(b):
@@ -307,7 +364,7 @@ def beat(b):
         n.update(gpu=str(b["gpu"])[:60], device=str(b["device"])[:10], note=str(b.get("note", ""))[:300], slots=int(b["slots"]), stats=st,
                  ai=str(b.get("ai", ""))[:200], prog={int(k): float(v) for k, v in b.get("prog", {}).items()}, seen=time.time())
         if st: n["peak"] = max(n["peak"], st[1])
-        n["song"] = str(b.get("song", ""))[:200]
+        n.update(song=str(b.get("song", ""))[:200], setup=str(b.get("setup", ""))[:100], eta=None if b.get("eta") is None else float(b["eta"]), mbps=int(b.get("mbps", 0)))
         n.update(ram=float(b.get("ram", 0)), speed=float(b.get("speed", 0)), home=bool(b.get("home")))
         if time.time() - BORN > 40 and not alive(brain["song"]) and not any(x.get("song") == "ready" and alive(k) for k, x in nodes.items()):      # RAM이 넉넉하고 회선이 가장 빠른 작업자
             brain["song"] = max((k for k, x in nodes.items() if alive(k) and x["ai"] == "ready" and not x.get("home") and x.get("ram", 0) >= 15), key=lambda k: nodes[k]["speed"], default=None)
@@ -327,12 +384,12 @@ def claim(b):
         clip = job["kind"] == "prompt"
         if b.get("home") and brain["warm"]: nodes[name]["seen"] = now; return {"prep": "plan"}       # 조정자의 GPU는 언어 모델이 쓰는 중
         if clip and job["state"] in ("plan", "run") and (int(b["slot"]) or job["state"] == "plan" or nodes[name]["ai"] != "ready"): nodes[name]["seen"] = now; return {"prep": job["state"]}
-        if clip and job["music"] == "wait" and job["state"] in ("run", "merge") and nodes[name]["song"] == "ready" and not alive(job.get("tuner")):
+        if clip and not int(b["slot"]) and job["music"] == "wait" and job["state"] in ("run", "done") and nodes[name]["song"] == "ready" and not alive(job.get("tuner")):
             if not any(f["s"] == "wait" for f in job["list"]) or (name not in job["team"] and sum(alive(x) for x in job["team"]) >= job["nodes"]):      # 맡을 장면이 없으면 음악을 만든다
                 nodes[name]["seen"] = now; job["tuner"] = name; return dict(job=job["id"], i=-1, kind="music", prompt=job["tune"], seconds=job["frames"] * 161 / 32)
         if job["state"] != "run" or nodes[name].get("bad", 0) >= 3: return {}
         nodes[name]["seen"] = now
-        if not usable(name): return {}
+        if not usable(name, clip): return {}
         if name not in job["team"]:
             if sum(alive(x) for x in job["team"]) >= job["nodes"]: return {}
             job["team"].append(name)
@@ -354,7 +411,7 @@ def giveup(b):
             if f["s"] != "busy" or f["name"] != f_node: return {}
             f.clear(); f["s"] = "wait"; job["redo"] += 1; job["fail"] += 1
             nodes[f_node]["bad"] = nodes[f_node].get("bad", 0) + 1                    # 세 번 연달아 실패한 노드는 이번 작업에서 뺀다
-            if job["fail"] > job["frames"] * 2 + 4 or all(n.get("bad", 0) >= 3 for x, n in nodes.items() if usable(x)): job.update(state="error", error="작업이 반복해서 실패했습니다: " + str(b.get("why", ""))[:200], wall=time.time() - job["t0"])   # 끝없이 되풀이하지 않게
+            if job["fail"] > job["frames"] * 2 + 4 or all(n.get("bad", 0) >= 3 for x, n in nodes.items() if usable(x, job["kind"] == "prompt")): job.update(state="error", error="작업이 반복해서 실패했습니다: " + str(b.get("why", ""))[:200], wall=time.time() - job["t0"])   # 끝없이 되풀이하지 않게
     return {}
 
 
@@ -372,42 +429,57 @@ def receive(q, data):
         f.update(s="done", name=name, n=nodes[name]["id"], slot=int(q["slot"][0]), sec=sec, end=now)
         nodes[name].update(seen=time.time(), bad=0); job["last"] = i
         if all(x["s"] == "done" for x in job["list"]):
-            job["wall"] = now; job["state"] = "merge"
+            job["span"] = now; job["state"] = "merge"
             threading.Thread(target=merge, args=(job,), daemon=True).start()
 
 
+def ffmpeg(*args):
+    importlib.invalidate_caches(); import imageio_ffmpeg
+    r = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", *map(str, args)], capture_output=True, text=True)
+    if r.returncode: raise RuntimeError(r.stderr[-300:])
+
+
+def finish(j):                              # 이어 붙인 영상에 배경음악을 입힌다. 음악이 아직이면 영상만 먼저 보여 준다
+    tmp = OUT / f"video.{threading.get_ident()}.mp4"
+    try:
+        if j.get("music") == "done":
+            end = j["frames"] * 161 / 32
+            ffmpeg("-i", OUT / "base.mp4", "-i", OUT / "music.wav", "-map", "0:v", "-map", "1:a", "-t", f"{end:.2f}", "-c:v", "copy", "-af", f"afade=t=in:d=0.3,afade=t=out:st={end - 1.5:.2f}:d=1.5", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp)
+        else: shutil.copy(OUT / "base.mp4", tmp)
+        with lock:
+            if job is j: os.replace(tmp, OUT / "video.mp4"); j["rev"] += 1; j["sound"] = j.get("music") == "done"
+    except (RuntimeError, OSError) as e: print("소리를 입히지 못함:", e, flush=True)
+
+
 def merge(j):
-    import imageio_ffmpeg
-    t = time.time()
-    src = ["-framerate", str(FPS), "-i", str(OUT / "%04d.png")]
+    t = time.time(); src = ["-framerate", FPS, "-i", OUT / "%04d.png"]
     if j["kind"] == "prompt":
-        (OUT / "list.txt").write_text("".join(f"file 'c{i:04d}.mp4'\n" for i in range(j["frames"]))); src = ["-f", "concat", "-i", str(OUT / "list.txt")]
-    for _ in range(180):
-        if j.get("music") != "wait": break
-        time.sleep(1)
-    if j.get("music") == "done":
-        end = j["frames"] * 161 / 32; src += ["-i", str(OUT / "music.wav"), "-t", f"{end:.2f}", "-af", f"afade=t=in:d=0.3,afade=t=out:st={end - 1.5:.2f}:d=1.5", "-c:a", "aac", "-b:a", "192k"]
-    r = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", *src,
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-movflags", "+faststart", str(OUT / "video.mp4")],
-                       capture_output=True, text=True)
+        (OUT / "list.txt").write_text("".join(f"file 'c{i:04d}.mp4'\n" for i in range(j["frames"]))); src = ["-f", "concat", "-i", OUT / "list.txt"]
+    try: ffmpeg(*src, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-movflags", "+faststart", OUT / "base.mp4"); had = j.get("music"); finish(j); bad = ""
+    except RuntimeError as e: bad = str(e)
     with lock:
-        j["merge"] = time.time() - t; j["state"] = "error" if r.returncode else "done"; j["error"] = r.stderr[-300:]; j["rev"] += 1
-        if not r.returncode and not j.get("again"):
+        j["merge"] = time.time() - t; j["state"] = "error" if bad else "done"; j["error"] = bad
+        if j.get("again"): j["fix"] = time.time() - j["t1"]
+        else: j["wall"] = time.time() - j["t0"]
+        if not bad and not j.get("again"):
             history.append(dict({k: j[k] for k in ("frames", "w", "h", "spp", "quality", "redo", "kind")}, title=j.get("title", ""), id=j["id"], nodes=len(j["team"]),
                                 wall=round(j["wall"], 1), merge=round(j["merge"], 1)))
             (OUT / "history.json").write_text(json.dumps(history))
+        late = not bad and j.get("music") == "done" and had == "wait"           # 합치는 사이에 음악이 도착함
+    if late: finish(j)
 
 
 def start(b):
-    global job
+    global job, wish
     lim = lambda k, lo, hi: max(lo, min(hi, int(b[k])))
     if b["quality"] not in QUALITY: raise ValueError("quality 값이 잘못됨")
     kind = "prompt" if "text" in b else "scene"; extra = {}
     if kind == "prompt":
         text = str(b["text"]).strip()
         if not 2 <= len(text) <= 1500: raise ValueError("만들고 싶은 영상을 2~1500자로 적어 주세요")
-        if not brain["ready"]: raise ValueError("장면 구성 AI를 준비하고 있습니다: " + brain["note"])
-        w, h = SHAPES[b["quality"], b.get("shape", "wide")]; b = dict(b, frames=max(1, min(12, int(b["shots"]))), w=w, h=h, spp=1); extra = dict(text=text, music="wait" if b.get("music") != "off" and any(n.get("song") == "ready" and alive(x) for x, n in nodes.items()) else "none")
+        if not AI: raise ValueError("프롬프트 영상 기능이 꺼져 있습니다")
+        if not able() or busy(): wish = dict(b, text=text); return {"queued": True}                 # 준비가 끝나거나 하던 일이 끝나면 자동으로 시작
+        w, h = SHAPES[b["quality"], b.get("shape", "wide")]; b = dict(b, frames=max(1, min(12, int(b["shots"]))), w=w, h=h, spp=1); extra = dict(text=text, music="wait" if b.get("music") != "off" else "none")
     with lock:
         if job and job["state"] in ("run", "merge"): raise ValueError("이미 실행 중입니다")
         OUT.mkdir(parents=True, exist_ok=True)
@@ -426,8 +498,13 @@ def again(b):                               # 마음에 안 드는 장면 하나
         if not job or job["kind"] != "prompt" or job["state"] != "done": raise ValueError("완성된 뒤에 다시 만들 수 있습니다")
         i = int(b["i"]); f = job["list"][i]; f.clear(); f["s"] = "wait"; job["shots"][i]["seed"] = random.randrange(2**31)
         if brain["warm"]: brain["conn"].send("cool")
-        job.update(state="run", again=True, fail=0, team=[], t0=time.time() - job["wall"])
+        job.update(state="run", again=True, fail=0, team=[], t0=time.time() - job["span"], t1=time.time())
     return {}
+
+
+def cancel(b):
+    global wish
+    wish = None; return {}
 
 
 def stop(b):
@@ -438,13 +515,13 @@ def stop(b):
 
 def state():
     with lock:
-        ns = [dict({k: v.get(k) for k in ("id", "gpu", "device", "note", "slots", "stats", "peak", "ai", "prog", "song", "ram", "speed")}, name=name, alive=alive(name), usable=usable(name)) for name, v in nodes.items()]
+        ns = [dict({k: v.get(k) for k in ("id", "gpu", "device", "note", "slots", "stats", "peak", "ai", "prog", "song", "ram", "setup", "eta", "mbps", "home")}, name=name, alive=alive(name), usable=usable(name), clip=usable(name, True)) for name, v in nodes.items()]
         j = None
         if job:
-            j = {k: job.get(k) for k in ("id", "frames", "w", "h", "spp", "quality", "state", "wall", "merge", "error", "redo", "last", "kind", "rev", "text", "title", "shots", "plan", "again", "music")}
+            j = {k: job.get(k) for k in ("id", "frames", "w", "h", "spp", "quality", "state", "wall", "merge", "error", "redo", "last", "kind", "rev", "text", "title", "shots", "plan", "again", "music", "sound", "fix")}
             j["list"] = [[f["s"], f.get("n", 0), f.get("slot", 0), round(f.get("t", 0), 2), round(f.get("sec", 0), 2), round(f.get("end", 0), 2)] for f in job["list"]]
-            j["tuner"] = nodes[job["tuner"]]["id"] if job.get("tuner") in nodes else 0; j["elapsed"] = job.get("wall") or time.time() - job["t0"]; j["team"] = len(job["team"])
-        return dict(nodes=ns, job=j, history=history[-12:], auth=bool(TOKEN), ai=dict(on=AI, ready=brain["ready"], note=brain["note"], song=any(n.get("song") == "ready" and alive(x) for x, n in nodes.items())))
+            j["tuner"] = nodes[job["tuner"]]["id"] if job.get("tuner") in nodes else 0; live = job["state"] in ("plan", "run", "merge"); j["elapsed"] = time.time() - (job["t1"] if job.get("again") else job["t0"]) if live else job.get("wall") or 0; j["span"] = time.time() - job["t0"] if live else job.get("span") or j["elapsed"]; j["team"] = len(job["team"])
+        return dict(nodes=ns, job=j, history=history[-12:], auth=bool(TOKEN), wish=wish and dict(text=wish["text"]), ai=dict(on=AI, ready=brain["ready"], note=brain["note"], eta=brain["eta"], mbps=brain["mbps"], song=any(n.get("song") == "ready" and alive(x) for x, n in nodes.items())))
 
 
 class Web(BaseHTTPRequestHandler):
@@ -458,7 +535,7 @@ class Web(BaseHTTPRequestHandler):
 
     def do_GET(self):
         p = urllib.parse.urlparse(self.path).path
-        if p == "/": return self.reply(PAGE.encode(), "text/html; charset=utf-8")
+        if p == "/": return self.reply(PAGE.replace("__SOURCE__", SOURCE).encode(), "text/html; charset=utf-8")
         if p == "/api/state": return self.reply(state(), Cache_Control="no-store")
         if p in ("/farm.py", "/ai.py", "/app.tgz") and (code := Path(__file__).with_name(p[1:])).exists(): return self.reply(code.read_bytes(), "application/octet-stream")
         m = re.fullmatch(r"/out/(\d{4}\.png|t\d{4}\.jpg|c\d{4}\.mp4|e\d{4}\.npy|video\.mp4)", p)
@@ -479,7 +556,7 @@ class Web(BaseHTTPRequestHandler):
         if not hmac.compare_digest(self.headers.get("X-Token", "").encode("utf-8", "replace"), TOKEN.encode()):
             return self.reply({"error": "FARM_TOKEN이 다릅니다"}, code=403)
         u = urllib.parse.urlparse(self.path)
-        todo = {"/api/claim": claim, "/api/beat": beat, "/api/giveup": giveup, "/api/start": start, "/api/stop": stop, "/api/again": again}.get(u.path)
+        todo = {"/api/claim": claim, "/api/beat": beat, "/api/giveup": giveup, "/api/start": start, "/api/stop": stop, "/api/cancel": cancel, "/api/again": again}.get(u.path)
         try:
             if todo: return self.reply(todo(json.loads(body)))
             if u.path == "/api/music": tuned(urllib.parse.parse_qs(u.query), body); return self.reply({})
@@ -517,23 +594,29 @@ textarea{font:inherit;color:var(--ink);border:1px solid var(--line);border-radiu
 .m{display:grid;grid-template-columns:42px 1fr 86px;gap:8px;align-items:center;font-size:13px;color:var(--sub);margin-top:5px}.m u{height:6px;border-radius:3px;background:#ECECF0;overflow:hidden}.m i{display:block;height:100%;transition:width .5s}.m span:last-child{text-align:right;white-space:nowrap}
 canvas{width:100%;display:block}.h{display:grid;grid-template-columns:minmax(200px,auto) 1fr;gap:4px 16px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}.h small{color:var(--sub);display:block;font-size:13px}
 .h div:last-child{display:flex;align-items:center;gap:10px;white-space:nowrap}.h i{height:20px;border-radius:0 5px 5px 0;background:#CFC3F0;min-width:3px}.h.best i{background:var(--p)}.h em{font-style:normal;font-weight:700;color:#5B35C5}
-@media(max-width:900px){.two{grid-template-columns:1fr}#nums{grid-template-columns:1fr 1fr}.h{grid-template-columns:1fr}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+#ready{margin-bottom:16px;border-color:#CFC3F0}#ready .top b{font-size:14px;color:#5B35C5;white-space:nowrap}#ready ul{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:12px 24px}#r1{grid-column:1/-1}#ready li>div{min-width:0}.n>small{display:block;font-size:13px;color:var(--sub);margin-top:3px}.idle #sum,.idle .work{display:none}#ready li{display:grid;grid-template-columns:18px 1fr;gap:10px;align-items:start}#ready li>i{width:12px;height:12px;border-radius:50%;margin:5px 0 0 2px;border:2px solid #B9A6EC}#ready li.ok>i{background:var(--p);border-color:var(--p)}
+#ready small{display:block;color:var(--sub);font-size:13px}#cmd{display:flex;gap:8px;margin-top:8px}#cmd code{flex:1;min-width:0;background:#F6F4FB;border-radius:8px;padding:9px 12px;font:13px/1.5 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}#cmd button{flex:none}
+#wish{display:flex;align-items:center;gap:12px;background:var(--pt);border-radius:10px;padding:10px 14px;margin:12px 0 0;font-size:14px}#wish span{flex:1;min-width:0;overflow-wrap:anywhere}#wish button{height:32px;font-size:13px}.warn{color:#9A5B00!important}
+@media(max-width:900px){#ready ul{grid-template-columns:1fr}#cmd{flex-direction:column}.two{grid-template-columns:1fr}#nums{grid-template-columns:1fr 1fr}.h{grid-template-columns:1fr}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style><header><div><h1>gcube 렌더 팜</h1><span id="conn"></span></div></header><main>
+<section id="ready" hidden><div class="top"><h2>준비 상황</h2><b id="eta"></b></div><ul>
+<li id="r1"><i></i><div><span>작업자 연결</span><small></small><div id="cmd"><code></code><button type="button">명령 복사</button></div></div></li>
+<li id="r2"><i></i><div><span>3D 장면 렌더</span><small></small></div></li><li id="r3"><i></i><div><span>장면 구성 AI</span><small></small></div></li><li id="r4"><i></i><div><span>영상 AI</span><small></small></div></li></ul></section>
 <nav id="tabs" hidden><button type="button" data-k="prompt">프롬프트로 만들기</button><button type="button" data-k="scene">3D 장면 렌더</button></nav>
 <form id="pform" hidden><label id="ask">만들고 싶은 영상<textarea name="text" rows="3" maxlength="1500" placeholder="예: 빨간 목도리를 한 주황색 아기 고양이가 눈 내린 골목을 걷다가 작은 빵집 창문을 들여다보는 따뜻한 영상"></textarea></label>
 <label>길이<select name="shots"><option value="1">5초 · 1장면<option value="2">10초 · 2장면<option value="3">15초 · 3장면<option value="4" selected>20초 · 4장면<option value="6">30초 · 6장면<option value="8">40초 · 8장면</select></label>
 <label>화면<select name="shape"><option value="wide">가로 16:9<option value="tall">세로 9:16</select></label><label>품질<select name="quality"><option value="high">고품질 720p<option value="fast">빠름 480p</select></label>
-<label>배경음악<select name="music"><option value="auto" id="auto">자동 작곡<option value="off">없음</select></label><label>사용할 노드<select name="nodes" class="count"></select></label><button class="go">영상 만들기</button><button class="stop" type="button" hidden>중지</button><span id="aist"></span></form>
+<label>배경음악<select name="music"><option value="auto" id="auto">자동 작곡<option value="off">없음</select></label><label>사용할 노드<select name="nodes" class="count"></select></label><button class="go" id="make">영상 만들기</button><button class="stop" type="button" hidden>중지</button><span id="aist"></span></form><div id="wish" hidden><span></span><button type="button">예약 취소</button></div>
 <form id="form"><label>프레임<input name="frames" type="number" value="120" min="1" max="480"></label>
 <label>해상도<select name="size"><option value="640x360">640×360<option value="1280x720" selected>1280×720<option value="1920x1080">1920×1080</select></label>
 <label>샘플(spp)<input name="spp" type="number" value="128" min="1" max="1024"></label>
 <label>품질<select name="quality"><option value="high">고품질<option value="fast">빠름</select></label>
 <label>사용할 노드<select name="nodes" class="count"></select></label><button class="go">렌더 시작</button><button class="stop" type="button" hidden>중지</button></form><label id="auth" hidden>FARM_TOKEN<input id="token" type="password" autocomplete="off"></label><div id="err" role="alert"></div>
 <section id="sum"><div id="nums"><div><span id="st">대기 중</span><b id="n1">–</b></div><div><span>걸린 시간</span><b id="n2">–</b></div><div><span>남은 시간</span><b id="n3">–</b></div><div><span>처리 속도</span><b id="n4">–</b></div><div><span>1대 대비</span><b id="n5">–</b></div></div><div id="bar"></div></section>
-<div class="two"><section><div class="top"><h2 id="vt">미리보기</h2><span><button id="back" hidden>영상으로 돌아가기</button> <button id="snd" hidden>소리 켜기</button> <a id="dl" download="gcube-render.mp4" hidden>영상 내려받기</a></span></div>
+<div class="two work"><section><div class="top"><h2 id="vt">미리보기</h2><span><button id="back" hidden>영상으로 돌아가기</button> <button id="snd" hidden>소리 켜기</button> <a id="dl" download="gcube-render.mp4" hidden>영상 내려받기</a></span></div>
 <div id="view"><p id="empty">렌더를 시작하면 완성된 프레임이 여기에 바로 보입니다</p><img id="pic" alt="" hidden><video id="vid" loop muted playsinline controls hidden></video></div><div id="cap"></div><div id="en" lang="en"></div></section>
 <section><div class="top"><h2 id="gt">프레임</h2><small id="gs"></small></div><div id="grid"></div></section></div>
-<section style="margin-bottom:16px"><div class="top"><h2>노드별 작업 시간표</h2><small id="ts"></small></div><canvas id="gantt" role="img" aria-label="노드별로 프레임을 렌더한 시간"></canvas></section>
+<section class="work" style="margin-bottom:16px"><div class="top"><h2>노드별 작업 시간표</h2><small id="ts"></small></div><canvas id="gantt" role="img" aria-label="노드별로 프레임을 렌더한 시간"></canvas></section>
 <div class="two"><section><div class="top"><h2>노드 상태</h2></div><div id="nodes"></div></section><section><div class="top"><h2>실행 기록</h2><small>짧을수록 빠름</small></div><div id="hist"></div></section></div></main><script>
 const C=["#7B4FE5","#1E88F5","#12A67C","#F08A24","#E0457B","#8A9A1F","#00A3B8","#A65A3A"],$=x=>document.getElementById(x),col=n=>C[(n-1)%C.length],pad=i=>String(i).padStart(4,"0");
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e},tm=s=>s<60?s.toFixed(1)+"초":Math.floor(s/60)+"분 "+Math.round(s%60)+"초",Q={high:"고품질",fast:"빠름"},all=q=>document.querySelectorAll(q);let tab=null,play=null;
@@ -542,30 +625,42 @@ function mode(m){$("empty").hidden=m!="empty";$("pic").hidden=m!="pic";$("vid").
 const clip=()=>S.job.kind=="prompt",key=j=>j.id+"-"+j.rev;
 function cap(i){if(i==frame)return;frame=i;const f=S.job.list[i];$("cap").replaceChildren();$("en").textContent="";if(!f||!f[1])return;const d=el("i","dot");d.style.background=col(f[1]);$("cap").append(d,`${i+1}번째 ${clip()?"장면":"프레임"} · 노드 ${f[1]} · ${clip()?"생성":"렌더"} ${tm(f[4])}`);if(clip())$("en").textContent="모델에 전달한 문장: "+S.job.shots[i].prompt;if(on>=0&&cells[on])cells[on].classList.remove("on");on=i;cells[i].classList.add("on")}
 $("snd").onclick=()=>{const v=$("vid");v.muted=!v.muted;if(!v.muted){v.currentTime=0;v.play()}};$("vid").onvolumechange=()=>{$("snd").textContent=$("vid").muted?"소리 켜기":"소리 끄기"};
-function video(src,what){$("snd").hidden=!(what=="all"&&S.job.music=="done");play=what;$("vid").src=src;mode("vid");$("vid").play().catch(()=>{})}
+function video(src,what){$("snd").hidden=!(what=="all"&&S.job.sound);play=what;$("vid").src=src;mode("vid");$("vid").play().catch(()=>{})}
 function show(i){if(clip()){frame=-1;video(`/out/c${pad(i)}.mp4?${id}-${S.job.shots[i].seed}`,i);$("back").hidden=vid!=key(S.job);cap(i);return}$("pic").src=`/out/${pad(i)}.png?${id}`;$("pic").alt=i+1+"번째 프레임";mode("pic");cap(i)}
 function final(){pick=null;frame=-1;video("/out/video.mp4?"+vid,"all");$("back").hidden=true}$("back").onclick=final;
 (function loop(){if(S&&S.job&&!$("vid").hidden&&play=="all"&&S.job.state=="done")cap(Math.min(S.job.frames-1,Math.floor($("vid").currentTime*(clip()?32/161:24)+.01)));requestAnimationFrame(loop)})();
 function gantt(j){const c=$("gantt"),ls=[...new Set(j.list.filter(f=>f[1]).map(f=>f[1]*100+f[2]))].sort((a,b)=>a-b),W=c.clientWidth,H=Math.max(1,ls.length)*18+30,r=devicePixelRatio||1;c.style.height=H+"px";c.width=W*r;c.height=H*r;const g=c.getContext("2d");g.scale(r,r);g.font="500 12px Pretendard,sans-serif";
- const L=58,T=Math.max(j.elapsed,1),x=t=>L+(W-L-8)*t/T,step=[1,2,5,10,20,30,60,120,300,600].find(s=>T/s<=10)||1200;g.textBaseline="middle";for(let t=0;t<=T;t+=step){g.fillStyle="#E9E9EE";g.fillRect(x(t),0,1,H-20);g.fillStyle="#5d5f68";g.textAlign=t?"center":"left";if(x(t)<W-14)g.fillText(t+"초",x(t),H-8)}
+ const L=58,T=Math.max(j.span||j.elapsed,1),x=t=>L+(W-L-8)*t/T,step=[1,2,5,10,20,30,60,120,300,600].find(s=>T/s<=10)||1200;g.textBaseline="middle";for(let t=0;t<=T;t+=step){g.fillStyle="#E9E9EE";g.fillRect(x(t),0,1,H-20);g.fillStyle="#5d5f68";g.textAlign=t?"center":"left";if(x(t)<W-14)g.fillText(t+"초",x(t),H-8)}
  ls.forEach((k,y)=>{if(0||y==0||Math.floor(ls[y-1]/100)!=Math.floor(k/100)){g.fillStyle="#0f0622";g.textAlign="left";g.fillText("노드 "+Math.floor(k/100),0,y*18+9)}});
  for(const f of j.list){if(!f[1])continue;const y=ls.indexOf(f[1]*100+f[2])*18,e=f[0]=="done"?f[3]+f[4]:T;g.globalAlpha=f[0]=="done"?1:.35;g.fillStyle=col(f[1]);g.fillRect(x(f[3]),y+2,Math.max(1,x(Math.min(e,T))-x(f[3])-1),14)}g.globalAlpha=1}
 function meter(k,v,p,c){const m=el("div","m"),u=el("u"),i=el("i");i.style.width=Math.min(100,p)+"%";i.style.background=c;u.append(i);m.append(el("span",0,k),u,el("span",0,v));return m}
-function draw(){const j=S.job,live=S.nodes.filter(n=>n.usable),bad=S.nodes.filter(n=>n.alive&&!n.usable).length,run=j&&["plan","run","merge"].includes(j.state);$("conn").textContent=`사용 가능한 노드 ${live.length}대`+(bad?` · GPU 오류로 제외 ${bad}대`:"");$("auth").hidden=!S.auth;
- const aiOK=S.nodes.filter(n=>n.usable&&n.ai=="ready"&&n.device!="CPU").length;if(tab==null)go(S.ai.on?"prompt":"scene");$("tabs").hidden=!S.ai.on;
-$("auto").textContent=S.ai.song?"자동 작곡":"준비 중";
- $("aist").textContent=!S.ai.ready?"장면 구성 AI: "+S.ai.note:!aiOK?"영상 모델을 받고 있습니다. 노드 상태를 확인하세요":"";
- all(".count").forEach((s,k)=>{const v=s.value,most=Math.max(1,k?live.length:aiOK);if(s.options.length!=most){const all=!v||+v==s.options.length;s.replaceChildren(...Array.from({length:most},(_,i)=>{const o=el("option",0,i+1+"대");o.value=i+1;return o}));s.value=all?most:Math.min(+v,most)}});
- all(".go").forEach((b,k)=>{b.disabled=run||!(k?live.length:aiOK&&S.ai.ready);b.textContent=run?"만드는 중":k?"렌더 시작":"영상 만들기"});all(".stop").forEach(b=>b.hidden=!(j&&(j.state=="run"||j.state=="plan")));
- $("nodes").replaceChildren(...(S.nodes.length?S.nodes:[]).map(n=>{const d=el("div","n"+(n.usable?"":" off")),h=el("header"),o=el("i","dot"),c=col(n.id),mine=j?j.list.filter(f=>f[1]==n.id&&f[0]=="done"):[],end=Math.max(0,...mine.map(f=>f[5]));o.style.background=c;d.title=n.name+(n.note?"\n"+n.note:"");
-  d.title+=`\nRAM ${n.ram}GB`;h.append(o,`노드 ${n.id}`,el("small",0,!n.alive?"연결 끊김":!n.usable?"GPU 인식 실패 · 작업에서 제외":`${n.gpu.replace("NVIDIA GeForce ","")}${n.device=="CPU"?"":" · "+n.device}`));d.append(h);if(n.stats){const[u,m,t,k,w]=n.stats;d.append(meter("GPU",`${u}% · ${Math.round(w)}W`,u,c),meter("VRAM",`${(m/1024).toFixed(1)}/${Math.round(t/1024)}GB`,m/t*100,c))}
-  if(n.alive&&n.ai&&n.ai!="ready")d.append(el("small",0,"영상 AI: "+n.ai));if(n.alive&&n.song&&n.song!="ready")d.append(el("small",0,"음악 AI: "+n.song));
+const mins=x=>x==null?"계산 중":x<60?"1분 미만":"약 "+Math.ceil(x/60)+"분";
+function ready(live,clips){const w=S.nodes.filter(n=>n.alive&&!n.home),d3=live.filter(n=>n.usable).length,ai=S.ai,go=ai.ready&&clips.length,row=(k,ok,t)=>{const e=$(k);e.className=ok?"ok":"";e.querySelector("small").textContent=t};
+ const done=go&&w.length&&S.nodes.filter(n=>n.alive).every(n=>n.ai=="ready"||n.ai.startsWith("실패"));$("ready").hidden=!ai.on||!!done;if(!ai.on||done)return;
+ const es=live.filter(n=>!n.home&&n.eta!=null).map(n=>n.eta),first=clips.length?0:es.length?Math.min(...es):null,left=ai.ready?first:ai.eta==null||first==null?null:Math.max(ai.eta,first);
+ $("eta").textContent=go?"지금 영상을 만들 수 있습니다":"첫 영상 시작까지 "+mins(left);
+ row("r1",w.length,w.length?`${w.length}대 연결됨`:"아래 명령을 작업자 워크로드의 컨테이너 명령에 붙여 넣으세요. 내 주소가 이미 들어 있습니다");$("cmd").hidden=!!w.length;
+ row("r2",d3,d3?`노드 ${d3}대에서 지금 쓸 수 있습니다`:(live.find(n=>n.setup)||{}).setup||"노드를 기다리는 중");
+ row("r3",ai.ready,ai.ready?"준비됨":ai.note+(ai.eta?` · ${mins(ai.eta)} 남음`:""));
+ const slow=live.filter(n=>!n.home&&n.ai!="ready"&&n.mbps&&n.eta>1500);row("r4",clips.length,(clips.length?`${clips.length}대 준비됨. 나머지는 준비되는 대로 합류합니다`:"준비된 노드부터 먼저 시작합니다")+(slow.length&&!clips.length&&slow.length==w.length?`. 작업자 회선이 느립니다(${Math.max(...slow.map(n=>n.mbps))}Mbps). 작업자 워크로드를 중지하고 다시 배포하면 더 빠른 노드를 받을 수도 있습니다`:""));$("r4").querySelector("small").classList.toggle("warn",slow.length==w.length&&!!w.length&&!clips.length)}
+$("cmd").querySelector("code").textContent=`bash -c "until timeout 30 python -c 'import sys, urllib.request as u; u.urlretrieve(*sys.argv[1:])' __SOURCE__/start.sh start.sh; do sleep 5; done; bash start.sh work ${location.origin}"`;
+$("cmd").querySelector("button").onclick=async e=>{const t=$("cmd").querySelector("code"),b=e.target;try{await navigator.clipboard.writeText(t.textContent);b.textContent="복사됨"}catch(_){getSelection().selectAllChildren(t);b.textContent="Ctrl+C로 복사"}setTimeout(()=>b.textContent="명령 복사",2000)};
+$("wish").querySelector("button").onclick=()=>post("/api/cancel",{});
+function draw(){const j=S.job,off=n=>n.device=="CPU"&&!n.usable,live=S.nodes.filter(n=>n.alive&&!off(n)),bad=S.nodes.filter(n=>n.alive&&off(n)).length,run=j&&["plan","run","merge"].includes(j.state),clips=S.nodes.filter(n=>n.clip);$("conn").textContent=`연결된 노드 ${live.length}대`+(bad?` · GPU 오류로 제외 ${bad}대`:"");$("auth").hidden=!S.auth;
+ const aiOK=clips.length;if(tab==null)go(S.ai.on?"prompt":"scene");$("tabs").hidden=!S.ai.on;ready(live,clips);
+ $("wish").hidden=!S.wish;if(S.wish)$("wish").firstChild.textContent=(run?"다음 순서로 예약됨: ":"예약됨. 준비가 끝나면 자동으로 시작합니다: ")+S.wish.text;
+ $("aist").textContent=S.wish||run||(S.ai.ready&&aiOK)?"":"지금 눌러 두면 준비가 끝나는 대로 시작합니다";
+ all(".count").forEach((s,k)=>{const v=s.value,most=k?live.filter(n=>n.usable).length:aiOK;if(s.options.length!=most+1){s.replaceChildren(...[64,...Array.from({length:most},(_,i)=>i+1)].map(x=>{const o=el("option",0,x==64?"모두":x+"대");o.value=x;return o}));s.value=v&&+v<=most?v:64}});
+ all(".go").forEach((b,k)=>{b.disabled=k?run||!live.some(n=>n.usable):!!S.wish;b.textContent=k?run?"만드는 중":"렌더 시작":run||!(S.ai.ready&&aiOK)?"영상 예약하기":"영상 만들기"});all(".stop").forEach(b=>b.hidden=!(j&&(j.state=="run"||j.state=="plan")));
+ $("nodes").replaceChildren(...(S.nodes.length?S.nodes:[]).map(n=>{const d=el("div","n"+(n.alive&&!off(n)?"":" off")),h=el("header"),o=el("i","dot"),c=col(n.id),mine=j?j.list.filter(f=>f[1]==n.id&&f[0]=="done"):[],end=Math.max(0,...mine.map(f=>f[5]));o.style.background=c;d.title=n.name+(n.note?"\n"+n.note:"");
+  d.title+=`\nRAM ${n.ram}GB`;h.append(o,`노드 ${n.id}`,el("small",0,!n.alive?"연결 끊김":off(n)?"GPU 인식 실패 · 작업에서 제외":`${n.gpu.replace("NVIDIA GeForce ","")}${n.home?" · 조정자":""}`));d.append(h);if(n.stats){const[u,m,t,k,w]=n.stats;d.append(meter("GPU",`${u}% · ${Math.round(w)}W`,u,c),meter("VRAM",`${(m/1024).toFixed(1)}/${Math.round(t/1024)}GB`,m/t*100,c))}
+  if(n.alive&&n.setup)d.append(el("small",0,n.setup));if(n.alive&&n.ai&&n.ai!="ready")d.append(el("small",0,`${n.ai}${n.eta?` · ${n.mbps}Mbps · ${mins(n.eta)} 남음`:""}`));if(n.alive&&n.song&&n.song!="ready")d.append(el("small",0,n.song));
   d.append(meter("완료",mine.length?j.kind=="prompt"?`${mine.length}장면`:`${mine.length}장 · ${(end/mine.length).toFixed(2)}초`:"0",j?mine.length/j.frames*100:0,c));return d}));
  if(!S.nodes.length)$("nodes").textContent="노드가 준비되는 중입니다";
  const top=Math.max(1,...S.history.map(h=>h.wall)),best=Math.min(...S.history.map(h=>h.wall));$("hist").replaceChildren(...S.history.slice().reverse().map(h=>{const r=el("div","h"+(h.wall==best?" best":"")),ph=h.kind=="prompt",a=el("div",0,ph?h.title:`${h.nodes}대 · ${Q[h.quality]}`),b=el("div"),i=el("i"),o=base(h);a.append(el("small",0,`${ph?h.nodes+"대 · "+h.frames+"장면":h.frames+"장"} · ${h.w}×${h.h}${ph?"":" · "+h.spp+"spp"}${h.redo?` · ${h.redo}장 재배정`:""}`));i.style.width=h.wall/top*60+"%";b.append(i,tm(h.wall));if(o&&h.nodes>1)b.append(el("em",0,(o.wall/h.wall).toFixed(2)+"배"));r.append(a,b);return r}));
  if(!S.history.length)$("hist").textContent="완료된 렌더가 아직 없습니다";
- if(!j){gantt({list:[],elapsed:10});return}
- const P=j.kind=="prompt";$("gt").textContent=P?(j.title||"장면"):"프레임";$("gs").textContent=P?(j.music=="done"?`배경음악: 노드 ${j.tuner} · `:j.music=="wait"&&j.tuner?`배경음악: 노드 ${j.tuner} 작곡 중 · `:"")+"누르면 장면만 재생":"아래 줄 색 = 그린 노드, 누르면 크게 보기";$("ts").textContent=P?"막대 하나 = 5초 장면 하나":"막대 하나 = 프레임 한 장";
+ document.body.classList.toggle("idle",!j);if(!j)return;
+ const P=j.kind=="prompt";$("gt").textContent=P?(j.title||"장면"):"프레임";$("gs").textContent=P?(j.music=="done"?`배경음악: 노드 ${j.tuner} · `:j.music=="wait"?j.tuner?`배경음악: 노드 ${j.tuner} 작곡 중 · `:S.ai.song?"":"배경음악은 음악 AI가 준비되면 입힙니다 · ":"")+"누르면 장면만 재생":"아래 줄 색 = 그린 노드, 누르면 크게 보기";$("ts").textContent=P?"막대 하나 = 5초 장면 하나":"막대 하나 = 프레임 한 장";
  if(id!=j.id){id=j.id;pick=null;on=frame=-1;shown=0;$("vid").removeAttribute("src");play=null;$("cap").replaceChildren();$("en").textContent="";$("snd").hidden=true;mode("empty");$("grid").className=P?"shots":"";cells=j.list.map((_,i)=>{const b=el("button","f");b.type="button";b.setAttribute("aria-label",i+1+(P?"번째 장면":"번째 프레임"));b.onclick=()=>{if(S.job.list[i][0]=="done"){pick=i;show(i)}};return b});
   $("grid").replaceChildren(...(P?cells.map((c,i)=>{const d=el("div","s"),x=el("div"),b=el("button",0,"다시 만들기");b.type="button";b.onclick=()=>post("/api/again",{i});x.append(el("i","dot"),el("span"),b);d.append(c,el("p"),x);return d}):cells))}
  $("empty").textContent=j.state=="plan"?"요청을 읽고 장면을 구성하고 있습니다":P?"장면이 완성되면 여기에서 바로 재생됩니다":"렌더를 시작하면 완성된 프레임이 여기에 바로 보입니다";
@@ -573,8 +668,8 @@ $("auto").textContent=S.ai.song?"자동 작곡":"준비 중";
   if(P){const d=f.parentNode,sh=j.shots&&j.shots[i];d.children[1].textContent=sh?sh.caption:"";const[o,l,b]=d.children[2].children;o.style.background=n?col(n):"#D2D3D8";l.textContent=t=="done"?`노드 ${n} · ${tm(j.list[i][4])}`:t=="busy"?`노드 ${n} · ${Math.round(pg*100)}%`:j.state=="plan"?"구성 중":"대기";b.hidden=j.state!="done"}
   const src=t=="done"?`/out/t${pad(i)}.jpg?${id}-${P?j.shots[i].seed:0}`:"";if(t=="done"){done++;by[n]=(by[n]||0)+1;if(!f.firstChild||f.firstChild.getAttribute("src")!=src){const m=el("img");m.alt="";m.src=src;f.replaceChildren(m)}}else if(f.firstChild)f.replaceChildren()});
  $("bar").replaceChildren(...Object.keys(by).map(n=>{const i=el("i");i.style.background=col(n);i.style.width=by[n]/j.frames*100+"%";return i}));
- const o=base(j),at=done+part,gen=j.elapsed-(j.plan||0),left=at>.2?(j.frames-at)*gen/at:0,unit=P?"장면":"장";$("st").textContent={plan:"장면 구성 중",run:`${P?"장면 만드는 중":"렌더 중"} · 노드 ${j.team}대`,merge:j.music=="wait"?"배경음악 만드는 중":"영상 합치는 중",done:`완료 · 노드 ${j.team}대`,stopped:"중지됨",error:"만들지 못함"}[j.state];$("n1").textContent=`${done} / ${j.frames}${unit}`;$("n2").textContent=tm(j.elapsed);
- $("n3").textContent=j.state=="run"?(done>=(P?0:4)&&at>.2?"약 "+tm(Math.round(left)).replace(".0",""):"계산 중"):"–";$("n4").textContent=done?P?`분당 ${(done*5/gen*60).toFixed(1)}초 분량`:`분당 ${(done/j.elapsed*60).toFixed(1)}장`:"–";$("n5").textContent=o&&done>(P?0:3)&&o.id!=j.id?((o.wall/j.frames)/(j.elapsed/done)).toFixed(2)+"배":o&&o.id==j.id?"기준":"기록 없음";if(j.state=="error")$("err").textContent=j.error;
+ const o=base(j),at=done+part,gen=(j.span||j.elapsed)-(j.plan||0),left=at>.2?(j.frames-at)*gen/at:0,unit=P?"장면":"장";$("st").textContent={plan:"장면 구성 중",run:`${P?"장면 만드는 중":"렌더 중"} · 노드 ${j.team}대`,merge:"영상 합치는 중",done:j.again&&j.fix?`장면을 다시 만듦 (${tm(j.fix)})`:`완료 · 노드 ${j.team}대`,stopped:"중지됨",error:"만들지 못함"}[j.state];$("n1").textContent=`${done} / ${j.frames}${unit}`;$("n2").textContent=tm(j.elapsed);
+ $("n3").textContent=j.state=="run"?(done>=(P?0:4)&&at>.2?"약 "+tm(Math.round(left)).replace(".0",""):"계산 중"):"–";$("n4").textContent=done?P?`분당 ${(done*5/gen*60).toFixed(1)}초 분량`:`분당 ${(done/j.elapsed*60).toFixed(1)}장`:"–";$("n5").textContent=o&&!j.again&&done>(P?0:3)&&o.id!=j.id?((o.wall/j.frames)/(j.elapsed/done)).toFixed(2)+"배":o&&o.id==j.id?"기준":"기록 없음";if(j.state=="error")$("err").textContent=j.error;
  if(j.state=="run"&&pick==null&&j.last!=null&&j.list[j.last][0]=="done"&&(P?play!==j.last:Date.now()-shown>1500)){shown=Date.now();show(j.last)}$("vt").textContent=j.state=="done"&&play=="all"?"완성 영상":"미리보기";$("dl").hidden=j.state!="done";
  if(j.state=="done"&&vid!=key(j)){vid=key(j);$("dl").href="/out/video.mp4?"+vid;final()}gantt(j)}
 async function tick(){try{S=await(await fetch("/api/state")).json();draw()}catch(e){$("conn").textContent="조정자에 연결할 수 없습니다";console.error(e)}setTimeout(tick,1000)}

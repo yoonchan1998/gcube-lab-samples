@@ -1,7 +1,7 @@
 """영상 생성 AI: 요청 문장(한글·영문) -> 장면 구성(Qwen3.5 9B) -> 장면별 5초 영상(Wan2.2 A14B, 270억 파라미터) -> 프레임 보간(RIFE).
   조정자: 장면 구성, 문장 인코딩   /   모든 노드: 장면 영상 생성 (RTX 50 시리즈, VRAM 8GB)
 """
-import gc, hashlib, json, os, re, shutil, subprocess, sys, threading, time, urllib.request
+import gc, hashlib, json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1"); os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
@@ -18,61 +18,57 @@ LAYERS, HEADS, QUANT_INPUT = 40, 40, True
 SIGMAS = tuple(5 * s / (1 + 4 * s) for s in (1, .75, .5, .25)) + (0.0,)   # 4단계 일정 (shift 5)
 
 
-# ---------- 모델 내려받기 ----------
-def fetch(role, say):
-    """role: work(영상 모델) / direct(문장 인코더) / song(배경음악 모델). say(문자열)로 진행 상황을 알린다."""
-    from huggingface_hub import hf_hub_download, try_to_load_from_cache
-    jobs = [(*f, 8.4) for f in A14B] + [(WAN, "vae/config.json", 0), (WAN, "vae/diffusion_pytorch_model.safetensors", .5), (*TAE, 0)]
+# ---------- 모델 내려받기: 파이썬 기본 기능만 써서, 라이브러리를 설치하는 동안에도 받을 수 있다 ----------
+def installed(name):                        # start.sh가 뒤에서 하는 설치가 끝났는지. 직접 설치한 경우에는 늘 참
+    d = os.getenv("SETUP_DIR"); return not d or (Path(d) / name).exists()
+
+
+def pull(url, path, tell=lambda n: None):
+    """끊겨도 받던 곳부터 이어받는다. 회선이 느리거나 노드가 다시 시작돼도 처음으로 돌아가지 않는다."""
+    part = path.with_name(path.name + ".part"); path.parent.mkdir(parents=True, exist_ok=True)
+    for k in range(200):
+        if path.exists(): return path
+        try:
+            have = part.stat().st_size if part.exists() else 0
+            r = urllib.request.urlopen(urllib.request.Request(url, headers={"Range": f"bytes={have}-", "User-Agent": "farm"} if have else {"User-Agent": "farm"}), timeout=30)
+            if have and r.status != 206: have = 0
+            size = r.headers["Content-Length"]; total = have + int(size) if size else None; last = 0
+            with open(part, "ab" if have else "wb") as out:
+                while data := r.read(2**20):
+                    out.write(data); have += len(data)
+                    if time.time() - last > 2: last = time.time(); tell(have)
+            if total and have != total: raise OSError(f"{have}/{total}바이트에서 끊김")
+            part.rename(path); return path
+        except OSError as e:
+            if getattr(e, "code", 0) == 416: part.unlink(missing_ok=True)              # 받아 둔 조각이 원본과 맞지 않음
+            print("내려받기 재시도:", str(e)[:200], flush=True); time.sleep(min(20, 2 * (k + 1)))
+    raise RuntimeError(f"내려받지 못했습니다: {url}")
+
+
+def grab(repo, f, tell=lambda n: None): return pull(f"https://huggingface.co/{repo}/resolve/main/{f}", CACHE / repo / f, tell)
+
+
+def fetch(role, say, base=0, whole=0):
+    """role: work(영상 모델) / direct(문장 인코더) / song(배경음악 모델). say(문자열, 받은 바이트, 전체 바이트)로 진행 상황을 알린다."""
+    jobs = [(WAN, "vae/config.json", 0), (WAN, "vae/diffusion_pytorch_model.safetensors", .5), (*TAE, 0)] + [(*f, 8.4) for f in A14B]
     if role == "song":
-        from huggingface_hub import HfApi
-        jobs = [(MUSIC, f.rfilename, f.size / 1e9) for f in HfApi().model_info(MUSIC, files_metadata=True).siblings if f.rfilename.endswith((".json", ".safetensors", ".txt", ".jinja", ".pt"))]
+        listing = json.loads(pull(f"https://huggingface.co/api/models/{MUSIC}?blobs=true", CACHE / "music.json").read_text())
+        jobs = [(MUSIC, f["rfilename"], (f.get("size") or 0) / 1e9) for f in listing["siblings"] if f["rfilename"].endswith((".json", ".safetensors", ".txt", ".jinja", ".pt"))]
     if role == "direct":
-        jobs = [(*ENC, 6.0), (WAN, "text_encoder/config.json", 0)]
-        jobs += [(WAN, "tokenizer/" + f, 0) for f in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "spiece.model")]
+        jobs = [(WAN, "text_encoder/config.json", 0)] + [(WAN, "tokenizer/" + f, 0) for f in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "spiece.model")] + [(*ENC, 6.0)]
     name = dict(work="영상 모델", direct="문장 인코더", song="배경음악 모델")[role]; total = sum(s for *_, s in jobs); done = 0
-    for repo, f, size in jobs:
-        say(f"{name} 받는 중 {done:.1f}/{total:.1f}GB")
-        for k in range(100):
-            try:
-                try: local(repo, f)
-                except OSError: grab(repo, f, lambda n: say(f"{name} 받는 중 {min(done + n / 1e9, total):.1f}/{total:.1f}GB")) if size > 1 or role == "song" else hf_hub_download(repo, f)
-                break
-            except Exception as e:
-                if k == 99: raise
-                print("내려받기 재시도:", str(e)[:200], flush=True); time.sleep(min(30, 5 * (k + 1)))
-        done += size
+    tell = lambda n: say(f"{name} 받는 중 {min(done + n / 1e9, total):.1f}/{total:.1f}GB", base + min(done * 1e9 + n, total * 1e9), whole or total * 1e9)
     if role == "work" and not (CACHE / "rife.pkl").exists():
-        data = urllib.request.urlopen(RIFE[0], timeout=120).read()
-        if hashlib.sha256(data).hexdigest() != RIFE[1]: raise RuntimeError("보간 모델 파일이 원본과 다름")
-        CACHE.mkdir(parents=True, exist_ok=True); (CACHE / "rife.pkl").write_bytes(data)
-
-
-def grab(repo, f, tell):
-    """큰 파일은 끊겨도 받던 곳부터 이어받는다. 회선이 느리거나 노드가 다시 시작돼도 처음으로 돌아가지 않는다."""
-    path = CACHE / repo / f; part = path.with_name(path.name + ".part"); path.parent.mkdir(parents=True, exist_ok=True); have = part.stat().st_size if part.exists() else 0
-    r = urllib.request.urlopen(urllib.request.Request(f"https://huggingface.co/{repo}/resolve/main/{f}", headers={"Range": f"bytes={have}-"}), timeout=60)
-    if r.status != 206: have = 0; total = int(r.headers["Content-Length"])
-    else: total = int(r.headers["Content-Range"].rsplit("/", 1)[1])
-    last = 0
-    with open(part, "ab" if have else "wb") as out:
-        while data := r.read(2**22):
-            out.write(data); have += len(data)
-            if time.time() - last > 2: last = time.time(); tell(have)
-    if have != total: raise OSError(f"{have}/{total}바이트에서 끊김")
-    part.rename(path)
-
-
-def speed():                                # 회선 속도(MB/s). 음악 담당을 고를 때 쓴다
-    t = time.time(); r = urllib.request.Request(f"https://huggingface.co/{A14B[0][0]}/resolve/main/{A14B[0][1]}", headers={"Range": f"bytes=0-{2**24 - 1}"})
-    return len(urllib.request.urlopen(r, timeout=60).read()) / 1e6 / (time.time() - t)
+        data = pull(RIFE[0], CACHE / "rife.download").read_bytes()
+        if hashlib.sha256(data).hexdigest() != RIFE[1]: (CACHE / "rife.download").unlink(); raise RuntimeError("보간 모델 파일이 원본과 다름")
+        (CACHE / "rife.download").rename(CACHE / "rife.pkl")
+    for repo, f, size in jobs: tell(0); grab(repo, f, tell); done += size
 
 
 def has_song(): return (CACHE / MUSIC / "vae/diffusion_pytorch_model.safetensors").exists()      # 이름순으로 받으므로 마지막 파일이 있으면 다 받은 것
 
 
-def local(repo, f):
-    from huggingface_hub import hf_hub_download
-    return str(CACHE / repo / f) if (CACHE / repo / f).exists() else hf_hub_download(repo, f, local_files_only=True)
+def local(repo, f): return str(CACHE / repo / f)
 
 
 # ---------- 8비트 모델 읽기: 원본의 절반 크기로 들고 있다가 계산할 때만 푼다 ----------
@@ -440,6 +436,7 @@ RULES = """You are a film director writing a storyboard for a text-to-video mode
 Turn the user's request (Korean or English) into exactly {n} shots that play in order as one video.
 - Follow the request faithfully. Keep every subject, action, place, time, mood and style the user asked for, and do not add a different story. Never invent people, animals or objects as subjects that the user did not mention: if the request is about a place, thing or landscape, then that itself is the subject.
 - subject: one English sentence describing the main subject's fixed look (species or age and build, hair or fur color, ears, clothing, collar or accessories with exact colors). Empty if there is no recurring character.
+- Say exactly how many main subjects are in every shot, and never let them multiply: for one kitten write "a single orange kitten, the only animal in the frame". Show the subject from the side or from behind when it looks at something, so that it is not mirrored into a second one.
 - style: one short English phrase for the look shared by all shots (medium, lighting, color). Default to realistic cinematic footage unless the user asks for another style.
 - shots[].prompt: 50-90 English words for ONE shot with ONE clear action: what the subject visibly does, setting, camera framing and movement. Call the subject by the same words in every shot and never contradict its look; never write "the same" or "again". No dialogue, captions, logos or cuts.
 - shots[].caption: what happens in this shot, one short sentence in {lang}.
@@ -453,11 +450,16 @@ def post(path, body, timeout=600):
     return urllib.request.urlopen(r, timeout=timeout)
 
 
+RUNNER, WEIGHTS, ENCODER = 1.76e9, 5.6e9, 6.0e9                          # 조정자가 받을 것: 언어 모델 실행기, 언어 모델, 문장 인코더
+
+
 def start_llm(say):
+    whole = RUNNER + WEIGHTS + ENCODER
     if not shutil.which("ollama"):
-        say("언어 모델 실행기 받는 중"); f = "/tmp/ollama.tar.zst"
-        urllib.request.urlretrieve("https://ollama.com/download/ollama-linux-amd64.tar.zst", f)
-        subprocess.run(["tar", "--zstd", "-xf", f, "-C", "/usr/local"], check=True); os.remove(f)
+        f = pull("https://ollama.com/download/ollama-linux-amd64.tar.zst", CACHE / "ollama.tar.zst", lambda n: say(f"언어 모델 실행기 받는 중 {n / 1e9:.1f}/{RUNNER / 1e9:.1f}GB", n, whole))
+        while not installed("zstd"): time.sleep(1)
+        say("언어 모델 실행기 푸는 중")
+        subprocess.run([sys.executable, "-c", "import sys, tarfile, zstandard as z; tarfile.open(fileobj=z.ZstdDecompressor().stream_reader(open(sys.argv[1], 'rb')), mode='r|').extractall('/usr/local', filter='tar')", str(f)], check=True); f.unlink()
     subprocess.Popen(["ollama", "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(60):
         try: urllib.request.urlopen(OLLAMA, timeout=2); break
@@ -467,7 +469,7 @@ def start_llm(say):
             for line in post("/api/pull", {"model": LLM}, 3600):
                 d = json.loads(line)
                 if d.get("error"): raise RuntimeError(d["error"])
-                if d.get("total", 0) > 1e8: say(f"언어 모델 받는 중 {d.get('completed', 0) / 1e9:.1f}/{d['total'] / 1e9:.1f}GB")
+                if d.get("total", 0) > 1e8: say(f"언어 모델 받는 중 {d.get('completed', 0) / 1e9:.1f}/{d['total'] / 1e9:.1f}GB", RUNNER + d.get("completed", 0), whole)
             return
         except (OSError, RuntimeError) as e:
             if k == 4: raise
@@ -503,11 +505,12 @@ def wait_gpu(limit=1500, seconds=40):
 
 def director(conn):
     """받는 말: (요청, 장면 수). 돌려주는 말: ('say', 상태) / ('ready',) / ('plan', 콘티, 인코딩 목록) / ('err', 이유)"""
-    import io, numpy as np, torch
-    from concurrent.futures import ThreadPoolExecutor
-    say = lambda s: (print(s, flush=True), conn.send(("say", s)))
+    import io
+    say = lambda s, have=None, whole=None: conn.send(("say", s, have, whole))
     try:
-        start_llm(say); fetch("direct", say)
+        start_llm(say); fetch("direct", say, RUNNER + WEIGHTS, RUNNER + WEIGHTS + ENCODER); say("AI 라이브러리 설치 마무리 중")
+        while not installed("ai"): time.sleep(1)
+        import numpy as np, torch
         from transformers import T5TokenizerFast
         tok = T5TokenizerFast.from_pretrained(str(Path(local(WAN, "tokenizer/tokenizer.json")).parent))
         conn.send(("ready",))

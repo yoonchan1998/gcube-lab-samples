@@ -19,13 +19,12 @@
 ## 실행 (이미지 python:3.13-slim)
 설치와 실행을 `start.sh`가 한 번에 처리합니다. gcube에서는 워크로드의 컨테이너 명령에 넣습니다.
 
-조정자 1대 (포트 8000)
+**1. 조정자 1대 (포트 8000)**
 ```
 bash -c "until timeout 30 python -c 'import sys, urllib.request as u; u.urlretrieve(*sys.argv[1:])' https://raw.githubusercontent.com/yoonchan1998/gcube-lab-samples/main/render-farm/start.sh start.sh; do sleep 5; done; bash start.sh serve"
 ```
-작업자 여러 대 (환경변수 `COORDINATOR`에 조정자의 서비스 주소)
-```
-bash -c "until timeout 30 python -c 'import sys, urllib.request as u; u.urlretrieve(*sys.argv[1:])' https://raw.githubusercontent.com/yoonchan1998/gcube-lab-samples/main/render-farm/start.sh start.sh; do sleep 5; done; bash start.sh work"
-```
+**2. 작업자 여러 대**: 조정자의 서비스 주소를 브라우저로 열면, 내 주소가 들어간 작업자 명령이 화면에 나옵니다. 그대로 복사해 작업자 워크로드의 컨테이너 명령에 붙여 넣으세요.
 
-주소를 아는 사람은 누구나 쓸 수 있으니, 공개할 때는 양쪽에 같은 `FARM_TOKEN`을 정하세요.
+웹 화면은 1분 안에 열리고, 설치와 모델 내려받기는 뒤에서 함께 진행됩니다. 영상은 미리 예약할 수 있고, 준비된 노드부터 일을 시작합니다. 준비 시간은 노드의 회선 속도가 정합니다.
+
+주소를 아는 사람은 누구나 쓸 수 있으니, 공개할 때는 양쪽에 같은 환경변수 `FARM_TOKEN`을 정하세요.

@@ -1,29 +1,44 @@
 #!/bin/bash
 # gcube 렌더 팜 설치와 실행 (이미지 python:3.13-slim, RTX 50 시리즈)
-#   bash start.sh serve    조정자: 웹 화면(포트 8000) + 자기 GPU로도 작업
-#   bash start.sh work     작업자: 환경변수 COORDINATOR 에 조정자 주소가 필요
-set -e
-MODE=$1
-case "$MODE" in serve|work) ;; *) echo "사용법: bash start.sh serve 또는 bash start.sh work"; exit 1;; esac
-if [ "$MODE" = work ] && [ -z "$COORDINATOR" ]; then echo "환경변수 COORDINATOR에 조정자 주소를 넣어 주세요"; exit 1; fi
-BASE=${BASE:-https://raw.githubusercontent.com/yoonchan1998/gcube-lab-samples/main/render-farm}
-export DEBIAN_FRONTEND=noninteractive PIP_ROOT_USER_ACTION=ignore PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONUNBUFFERED=1
-retry() { for i in 1 2 3 4 5; do "$@" && return 0; echo "다시 시도 $i: $1"; sleep 5; done; return 1; }
+#   bash start.sh serve                     조정자: 웹 화면(포트 8000) + 자기 GPU로도 작업
+#   bash start.sh work https://조정자주소    작업자 (주소는 환경변수 COORDINATOR로 넣어도 된다)
+# 웹 화면을 먼저 켜고, 설치와 모델 내려받기는 뒤에서 동시에 한다. 진행 상황은 웹 화면에 나온다.
+MODE=$1; export COORDINATOR=${2:-$COORDINATOR}
+case "$MODE" in serve|work) ;; *) echo "사용법: bash start.sh serve 또는 bash start.sh work https://조정자주소"; exit 1;; esac
+if [ "$MODE" = work ] && [ -z "$COORDINATOR" ]; then echo "조정자 주소를 넣어 주세요: bash start.sh work https://조정자주소"; exit 1; fi
+export BASE=${BASE:-https://raw.githubusercontent.com/yoonchan1998/gcube-lab-samples/main/render-farm}
+export SETUP_DIR=/app/setup DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 UV_HTTP_TIMEOUT=60 UV_LINK_MODE=copy
+mkdir -p $SETUP_DIR && cd /app
+say() { echo "[설치] $1"; echo "$1" > $SETUP_DIR/note; }
+retry() { until "$@"; do echo "연결이 끊겨 다시 시도합니다: $1 $2"; sleep 5; done; }
 
-mkdir -p /app && cd /app
-echo "[1/4] 시스템 라이브러리"
-LIBS="zstd libgl1 libsm6 libice6 libx11-6 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrender1"
-APT="-qq -o Acquire::Retries=2 -o Acquire::http::Timeout=10 -o APT::Update::Error-Mode=any"
-for i in $(seq 10); do                       # 데비안 서버 연결이 불안정하면 미러를 번갈아 쓴다
-  timeout 180 apt-get $APT update && timeout 300 apt-get $APT install -y --download-only $LIBS && break
-  [ $((i % 2)) = 1 ] && M=mirror.kakao.com || M=deb.debian.org
-  echo "다시 시도 $i: $M"; sed -i -E "s#http://[^/]+/#http://$M/#" /etc/apt/sources.list.d/*.sources
-done
-apt-get -qq install -y $LIBS >/dev/null 2>&1 || { echo "시스템 라이브러리 설치 실패"; exit 1; }
-echo "[2/4] PyTorch"
-retry pip install -q --no-cache-dir torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-echo "[3/4] Blender와 AI 라이브러리"
-retry pip install -q --no-cache-dir bpy==5.3.1 imageio-ffmpeg diffusers==0.44.0 transformers==5.27.1 accelerate gguf comfy-kitchen nvidia-cublas
-echo "[4/4] 코드 내려받기"
-for f in farm.py ai.py; do retry python -c 'import sys, urllib.request as u; open(sys.argv[2], "wb").write(u.urlopen(sys.argv[1], timeout=30).read())' "$BASE/$f" $f; done
+fetch='import sys, urllib.request as u
+data = u.urlopen(sys.argv[1], timeout=30).read(); open(sys.argv[2], "wb").write(data)'
+for f in farm.py ai.py; do retry python -c "$fetch" "$BASE/$f" $f 2>/dev/null; done
+
+system_libs() {                              # Blender가 쓰는 화면 라이브러리. 데비안 서버 연결이 불안정하면 미러를 번갈아 쓴다
+  LIBS="libgl1 libsm6 libice6 libx11-6 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrender1"
+  APT="-qq -o Acquire::Retries=2 -o Acquire::http::Timeout=10 -o APT::Update::Error-Mode=any"
+  for i in $(seq 20); do
+    timeout 120 apt-get $APT update && timeout 200 apt-get $APT install -y --download-only $LIBS >/dev/null && apt-get -qq install -y $LIBS >/dev/null 2>&1 && return 0
+    [ $((i % 2)) = 1 ] && M=mirror.kakao.com || M=deb.debian.org
+    echo "연결이 끊겨 다시 시도합니다: $M"; sed -i -E "s#http://[^/]+/#http://$M/#" /etc/apt/sources.list.d/*.sources
+  done; return 1
+}
+
+install() {
+  say "Blender 설치 중"
+  system_libs & LIBS_JOB=$!
+  retry pip install -q --no-cache-dir --root-user-action=ignore --disable-pip-version-check uv
+  retry uv pip install -q --system --no-cache bpy==5.3.1 imageio-ffmpeg zstandard; touch $SETUP_DIR/zstd
+  ( while kill -0 $LIBS_JOB 2>/dev/null; do sleep 1; done; touch $SETUP_DIR/3d ) &
+  say "AI 라이브러리 설치 중"
+  echo 'triton ; sys_platform == "never"' > skip.txt          # 이 데모에서 쓰지 않는 188MB
+  CUDA=$(nvidia-smi 2>/dev/null | grep -oE 'CUDA[A-Za-z ]*Version *: *[0-9]+' | grep -oE '[0-9]+$' | head -1)
+  if [ "${CUDA:-13}" -ge 13 ]; then retry uv pip install -q --system --no-cache --override skip.txt torch==2.11.0
+  else retry uv pip install -q --system --no-cache --override skip.txt torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128; fi
+  retry uv pip install -q --system --no-cache --override skip.txt diffusers==0.44.0 transformers==5.27.1 accelerate gguf comfy-kitchen nvidia-cublas
+  touch $SETUP_DIR/ai; say "설치 완료"
+}
+[ -f $SETUP_DIR/ai ] || install &
 exec python farm.py "$MODE"
