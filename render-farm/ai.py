@@ -45,6 +45,11 @@ def pull(url, path, tell=lambda n: None):
     raise RuntimeError(f"내려받지 못했습니다: {url}")
 
 
+def after_blender(limit=90):                 # 작은 Blender부터 회선을 다 쓰게 해서 3D 렌더를 먼저 열어 준다. 전체 시간은 그대로다
+    t = time.time()
+    while not installed("zstd") and time.time() - t < limit: time.sleep(1)
+
+
 def grab(repo, f, tell=lambda n: None): return pull(f"https://huggingface.co/{repo}/resolve/main/{f}", CACHE / repo / f, tell)
 
 
@@ -436,7 +441,7 @@ RULES = """You are a film director writing a storyboard for a text-to-video mode
 Turn the user's request (Korean or English) into exactly {n} shots that play in order as one video.
 - Follow the request faithfully. Keep every subject, action, place, time, mood and style the user asked for, and do not add a different story. Never invent people, animals or objects as subjects that the user did not mention: if the request is about a place, thing or landscape, then that itself is the subject.
 - subject: one English sentence describing the main subject's fixed look (species or age and build, hair or fur color, ears, clothing, collar or accessories with exact colors). Empty if there is no recurring character.
-- Say exactly how many main subjects are in every shot, and never let them multiply: for one kitten write "a single orange kitten, the only animal in the frame". Show the subject from the side or from behind when it looks at something, so that it is not mirrored into a second one.
+- Say exactly how many main subjects are in every shot, and never let them multiply: for one kitten write "a single orange kitten, the only animal in the frame". Never write a reflection or mirror image of the subject: when it looks at a window, water or a mirror, show it from behind and describe what is behind the glass.
 - style: one short English phrase for the look shared by all shots (medium, lighting, color). Default to realistic cinematic footage unless the user asks for another style.
 - shots[].prompt: 50-90 English words for ONE shot with ONE clear action: what the subject visibly does, setting, camera framing and movement. Call the subject by the same words in every shot and never contradict its look; never write "the same" or "again". No dialogue, captions, logos or cuts.
 - shots[].caption: what happens in this shot, one short sentence in {lang}.
@@ -484,7 +489,8 @@ def storyboard(text, n):
     for k in range(3):
         body = dict(model=LLM, stream=False, think=False, format=schema, keep_alive=-1, options=dict(temperature=.4, num_ctx=8192, num_predict=3000, seed=k),
                     messages=[{"role": "system", "content": RULES.format(n=n, lang=lang)}, {"role": "user", "content": text}])
-        try: d = json.loads(json.load(post("/api/chat", body))["message"]["content"])
+        got = json.load(post("/api/chat", body)); print(f"언어 모델 {k + 1}번째 답: {got.get('eval_count', 0)}토큰, 초당 {got.get('eval_count', 0) / max(1, got.get('eval_duration', 1)) * 1e9:.0f}토큰", flush=True)
+        try: d = json.loads(got["message"]["content"])
         except ValueError: continue                         # 드물게 JSON이 중간에 끊기면 다시
         if d["refused"]: raise PermissionError(d["reason"] or "만들 수 없는 내용입니다")
         if len(d["shots"]) == n:
@@ -509,7 +515,7 @@ def director(conn):
     os.setsid()                             # 언어 모델 서버와 한 묶음으로 두어 함께 끌 수 있게 한다
     say = lambda s, have=None, whole=None: conn.send(("say", s, have, whole))
     try:
-        start_llm(say); fetch("direct", say, RUNNER + WEIGHTS, RUNNER + WEIGHTS + ENCODER); say("AI 라이브러리 설치 마무리 중")
+        after_blender(); start_llm(say); fetch("direct", say, RUNNER + WEIGHTS, RUNNER + WEIGHTS + ENCODER); say("AI 라이브러리 설치 마무리 중")
         while not installed("ai"): time.sleep(1)
         import numpy as np, torch
         from transformers import T5TokenizerFast

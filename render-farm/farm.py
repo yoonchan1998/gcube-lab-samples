@@ -213,7 +213,7 @@ def work():
             info["ai"] = text
             if have is not None: info.update(see(have, whole)); info["speed"] = max(info["speed"], info["mbps"] / 8)
         try:
-            import ai; ai.fetch("work", tell); info.update(eta=0, ai="AI 라이브러리 설치 마무리 중")
+            import ai; ai.after_blender(); ai.fetch("work", tell); info.update(eta=0, ai="AI 라이브러리 설치 마무리 중")
             while not installed("ai"): time.sleep(1)
             info["song"] = "ready" if ai.has_song() and info["ram"] >= 15 else info["song"]; info["ai"] = "ready"
         except Exception as e: info["ai"] = f"실패: {str(e)[:150]}"; print("영상 모델 준비 실패:", e, flush=True)
@@ -667,12 +667,12 @@ function meter(k,v,p,c){const m=el("div","m"),u=el("u"),i=el("i");i.style.width=
 const mins=x=>x==null?"계산 중":x<60?"1분 미만":"약 "+Math.ceil(x/60)+"분";
 function ready(live,clips){const w=S.nodes.filter(n=>n.alive&&!n.home),d3=live.filter(n=>n.usable).length,ai=S.ai,go=ai.ready&&clips.length,row=(k,ok,t)=>{const e=$(k);e.className=ok?"ok":"";e.querySelector("small").textContent=t};
  const done=go&&w.length&&S.nodes.filter(n=>n.alive).every(n=>n.ai=="ready"||n.ai.startsWith("실패"));$("ready").hidden=!ai.on||!!done;if(!ai.on||done)return;
- const es=live.filter(n=>n.eta!=null).map(n=>n.eta),first=clips.length?0:es.length?Math.min(...es):null,left=ai.ready?first:ai.eta==null||first==null?null:Math.max(ai.eta,first);
+ const es=live.filter(n=>n.eta!=null).map(n=>n.eta).concat(!ai.ready&&ai.eta!=null&&ai.mbps?[ai.eta+17.3e3*8/ai.mbps]:[]),first=clips.length?0:es.length?Math.min(...es):null,left=ai.ready?first:ai.eta==null||first==null?null:Math.max(ai.eta,first);
  $("eta").textContent=go?"지금 영상을 만들 수 있습니다":"첫 영상 시작까지 "+mins(left);
  row("r1",w.length,w.length?`${w.length}대 연결됨`:"아래 명령을 작업자 워크로드의 컨테이너 명령에 붙여 넣으세요. 내 주소가 이미 들어 있습니다");$("cmd").hidden=!!w.length;
  row("r2",d3,d3?`노드 ${d3}대에서 지금 쓸 수 있습니다`:(live.find(n=>n.setup)||{}).setup||"노드를 기다리는 중");
  row("r3",ai.ready,(ai.ready?"준비됨":ai.note+(ai.eta?` · ${mins(ai.eta)} 남음`:""))+(ai.host?` · 노드 ${ai.host}`:""));
- const slow=live.filter(n=>!n.home&&n.ai!="ready"&&n.mbps&&n.eta>1500);row("r4",clips.length,(clips.length?`${clips.length}대 준비됨. 나머지는 준비되는 대로 합류합니다`:"준비된 노드부터 먼저 시작합니다")+(slow.length&&!clips.length&&slow.length==w.length?`. 작업자 회선이 느립니다(${Math.max(...slow.map(n=>n.mbps))}Mbps). 작업자 워크로드를 중지하고 다시 배포하면 더 빠른 노드를 받을 수도 있습니다`:""));$("r4").querySelector("small").classList.toggle("warn",slow.length==w.length&&!!w.length&&!clips.length)}
+ const slow=live.filter(n=>!n.home&&n.ai!="ready"&&!n.setup&&n.mbps&&n.eta>1500);row("r4",clips.length,(clips.length?`${clips.length}대 준비됨. 나머지는 준비되는 대로 합류합니다`:"준비된 노드부터 먼저 시작합니다")+(slow.length&&!clips.length&&slow.length==w.length?`. 작업자 회선이 느립니다(${Math.max(...slow.map(n=>n.mbps))}Mbps). 작업자 워크로드를 중지하고 다시 배포하면 더 빠른 노드를 받을 수도 있습니다`:""));$("r4").querySelector("small").classList.toggle("warn",slow.length==w.length&&!!w.length&&!clips.length)}
 $("cmd").querySelector("code").textContent=`bash -c "until timeout 30 python -c 'import sys, urllib.request as u; u.urlretrieve(*sys.argv[1:])' __SOURCE__/start.sh start.sh; do sleep 5; done; bash start.sh work ${location.origin}"`;
 $("cmd").querySelector("button").onclick=async e=>{const t=$("cmd").querySelector("code"),b=e.target;try{await navigator.clipboard.writeText(t.textContent);b.textContent="복사됨"}catch(_){getSelection().selectAllChildren(t);b.textContent="Ctrl+C로 복사"}setTimeout(()=>b.textContent="명령 복사",2000)};
 $("wish").querySelector("button").onclick=()=>post("/api/cancel",{});
