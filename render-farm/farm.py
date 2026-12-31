@@ -649,7 +649,7 @@ canvas{width:100%;display:block}.h{display:grid;grid-template-columns:minmax(200
 <section class="work" style="margin-bottom:16px"><div class="top"><h2>노드별 작업 시간표</h2><small id="ts"></small></div><canvas id="gantt" role="img" aria-label="노드별로 프레임을 렌더한 시간"></canvas></section>
 <div class="two"><section><div class="top"><h2>노드 상태</h2></div><div id="nodes"></div></section><section><div class="top"><h2>실행 기록</h2><small>짧을수록 빠름</small></div><div id="hist"></div></section></div></main><script>
 const C=["#7B4FE5","#1E88F5","#12A67C","#F08A24","#E0457B","#8A9A1F","#00A3B8","#A65A3A"],$=x=>document.getElementById(x),col=n=>C[(n-1)%C.length],pad=i=>String(i).padStart(4,"0");
-const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e},tm=s=>s<60?s.toFixed(1)+"초":Math.floor(s/60)+"분 "+Math.round(s%60)+"초",Q={high:"고품질",fast:"빠름"},all=q=>document.querySelectorAll(q);let tab=null,play=null;
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e},tm=s=>s<59.95?s.toFixed(1)+"초":(s=Math.round(s),Math.floor(s/60)+"분 "+s%60+"초"),Q={high:"고품질",fast:"빠름"},all=q=>document.querySelectorAll(q);let tab=null,play=null;
 let S,id=0,vid=0,pick=null,shown=0,cells=[],on=-1,frame=-1;const base=j=>S.history.filter(h=>h.nodes==1&&!h.redo&&(h.kind||"scene")==j.kind&&["frames","w","h","spp","quality"].every(k=>h[k]==j[k])).pop();
 function mode(m){$("empty").hidden=m!="empty";$("pic").hidden=m!="pic";$("vid").hidden=m!="vid";$("back").hidden=!(m=="pic"&&S.job&&vid==key(S.job));if(m!="vid")$("vid").pause()}
 const clip=()=>S.job.kind=="prompt",key=j=>j.id+"-"+j.rev;
@@ -668,7 +668,7 @@ const mins=x=>x==null?"계산 중":x<60?"1분 미만":"약 "+Math.ceil(x/60)+"�
 function ready(live,clips){const w=S.nodes.filter(n=>n.alive&&!n.home),d3=live.filter(n=>n.usable).length,ai=S.ai,go=ai.ready&&clips.length,row=(k,ok,t)=>{const e=$(k);e.className=ok?"ok":"";e.querySelector("small").textContent=t};
  const done=go&&w.length&&S.nodes.filter(n=>n.alive).every(n=>n.ai=="ready"||n.ai.startsWith("실패"));$("ready").hidden=!ai.on||!!done;if(!ai.on||done)return;
  const es=live.filter(n=>n.eta!=null).map(n=>n.eta).concat(!ai.ready&&ai.eta!=null&&ai.mbps?[ai.eta+17.3e3*8/ai.mbps]:[]),first=clips.length?0:es.length?Math.min(...es):null,left=ai.ready?first:ai.eta==null||first==null?null:Math.max(ai.eta,first);
- $("eta").textContent=go?"지금 영상을 만들 수 있습니다":"첫 영상 시작까지 "+mins(left);
+ $("eta").textContent=go?"지금 영상을 만들 수 있습니다":"첫 영상 시작까지 "+(left&&live.some(n=>n.setup)?mins(left).replace("약","길어도"):mins(left));        // 라이브러리를 함께 받는 동안에는 실제보다 길게 잡힌다
  row("r1",w.length,w.length?`${w.length}대 연결됨`:"아래 명령을 작업자 워크로드의 컨테이너 명령에 붙여 넣으세요. 내 주소가 이미 들어 있습니다");$("cmd").hidden=!!w.length;
  row("r2",d3,d3?`노드 ${d3}대에서 지금 쓸 수 있습니다`:(live.find(n=>n.setup)||{}).setup||"노드를 기다리는 중");
  row("r3",ai.ready,(ai.ready?"준비됨":ai.note+(ai.eta?` · ${mins(ai.eta)} 남음`:""))+(ai.host?` · 노드 ${ai.host}`:""));
