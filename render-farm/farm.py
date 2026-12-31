@@ -420,13 +420,12 @@ def claim(b):
         if job["state"] != "run" or nodes[name].get("bad", 0) >= 3: return {}
         nodes[name]["seen"] = now
         if not usable(name, clip): return {}
-        if name not in job["team"]:
-            if sum(alive(x) for x in job["team"]) >= job["nodes"]: return {}
-            job["team"].append(name)
+        if name not in job["team"] and sum(alive(x) for x in job["team"]) >= job["nodes"]: return {}
         for i, f in enumerate(job["list"]):
             lost = f["s"] == "busy" and time.time() - nodes[f["name"]]["seen"] > (LOST * 4 if clip else LOST)      # 장면 하나는 몇 분짜리라 통신이 잠깐 늦어도 기다린다
             if f["s"] == "wait" or lost:
                 job["redo"] += lost
+                if name not in job["team"]: job["team"].append(name)                # 실제로 일을 받은 노드만 센다
                 f.update(s="busy", name=name, n=nodes[name]["id"], slot=int(b["slot"]), t=now - job["t0"])
                 if clip: return dict(job=job["id"], i=i, kind="prompt", w=job["w"], h=job["h"], n=81, fast=job["quality"] == "fast", seed=job["shots"][i]["seed"], embed=f"/out/e{i:04d}.npy")
                 return dict(job=job["id"], i=i, kind="scene", **{k: job[k] for k in ("w", "h", "spp", "frames", "quality")})
@@ -668,7 +667,7 @@ const mins=x=>x==null?"계산 중":x<60?"1분 미만":"약 "+Math.ceil(x/60)+"�
 function ready(live,clips){const w=S.nodes.filter(n=>n.alive&&!n.home),d3=live.filter(n=>n.usable).length,ai=S.ai,go=ai.ready&&clips.length,row=(k,ok,t)=>{const e=$(k);e.className=ok?"ok":"";e.querySelector("small").textContent=t};
  const done=go&&w.length&&S.nodes.filter(n=>n.alive).every(n=>n.ai=="ready"||n.ai.startsWith("실패"));$("ready").hidden=!ai.on||!!done;if(!ai.on||done)return;
  const es=live.filter(n=>n.eta!=null).map(n=>n.eta).concat(!ai.ready&&ai.eta!=null&&ai.mbps?[ai.eta+17.3e3*8/ai.mbps]:[]),first=clips.length?0:es.length?Math.min(...es):null,left=ai.ready?first:ai.eta==null||first==null?null:Math.max(ai.eta,first);
- $("eta").textContent=go?"지금 영상을 만들 수 있습니다":"첫 영상 시작까지 "+(left&&live.some(n=>n.setup)?mins(left).replace("약","길어도"):mins(left));        // 라이브러리를 함께 받는 동안에는 실제보다 길게 잡힌다
+ $("eta").textContent=go?"지금 영상을 만들 수 있습니다":!w.length?"작업자를 연결하면 남은 시간이 나옵니다":"첫 영상 시작까지 "+(left&&live.some(n=>n.setup)?mins(left).replace("약","길어도"):mins(left));        // 라이브러리를 함께 받는 동안에는 실제보다 길게 잡힌다
  row("r1",w.length,w.length?`${w.length}대 연결됨`:"아래 명령을 작업자 워크로드의 컨테이너 명령에 붙여 넣으세요. 내 주소가 이미 들어 있습니다");$("cmd").hidden=!!w.length;
  row("r2",d3,d3?`노드 ${d3}대에서 지금 쓸 수 있습니다`:(live.find(n=>n.setup)||{}).setup||"노드를 기다리는 중");
  row("r3",ai.ready,(ai.ready?"준비됨":ai.note+(ai.eta?` · ${mins(ai.eta)} 남음`:""))+(ai.host?` · 노드 ${ai.host}`:""));
