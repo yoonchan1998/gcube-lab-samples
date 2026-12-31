@@ -16,13 +16,14 @@ fetch='import sys, urllib.request as u
 data = u.urlopen(sys.argv[1], timeout=30).read(); open(sys.argv[2], "wb").write(data)'
 for f in farm.py ai.py; do retry python -c "$fetch" "$BASE/$f" $f 2>/dev/null; done
 
-system_libs() {                              # Blender가 쓰는 화면 라이브러리. 데비안 서버 연결이 불안정하면 미러를 번갈아 쓴다
+system_libs() {                              # Blender가 쓰는 화면 라이브러리. 노드가 막 켜졌을 때는 연결이 자주 끊겨서, 짧게 끊고 데비안 서버와 국내 미러를 번갈아 쓴다
   LIBS="libgl1 libsm6 libice6 libx11-6 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrender1"
   APT="-qq -o Acquire::Retries=2 -o Acquire::http::Timeout=10 -o APT::Update::Error-Mode=any"
-  for i in $(seq 20); do
-    timeout 120 apt-get $APT update && timeout 200 apt-get $APT install -y --download-only $LIBS >/dev/null && apt-get -qq install -y $LIBS >/dev/null 2>&1 && return 0
-    [ $((i % 2)) = 1 ] && M=mirror.kakao.com || M=deb.debian.org
-    echo "연결이 끊겨 다시 시도합니다: $M"; sed -i -E "s#http://[^/]+/#http://$M/#" /etc/apt/sources.list.d/*.sources
+  . /etc/os-release; echo "deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://mirror.kakao.com/debian $VERSION_CODENAME main" > mirror.list
+  for i in $(seq 40); do
+    [ $((i % 2)) = 0 ] && FROM="-o Dir::Etc::sourcelist=/app/mirror.list -o Dir::Etc::sourceparts=-" || FROM=""
+    timeout 45 apt-get $APT $FROM update && timeout 150 apt-get $APT $FROM install -y --download-only $LIBS >/dev/null && apt-get -qq $FROM install -y $LIBS >/dev/null 2>&1 && return 0
+    echo "연결이 끊겨 다시 시도합니다: apt-get"; sleep 2
   done; return 1
 }
 
