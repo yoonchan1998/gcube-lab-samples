@@ -4,8 +4,8 @@
   start.sh로 켜면 설치가 끝나기 전에 화면부터 열리고, 준비된 노드부터 일을 시작한다.
   FARM_TOKEN을 두 쪽에 같은 값으로 정하면 그 값을 아는 노드와 사람만 쓸 수 있다.
 """
-import hmac, importlib, importlib.util, json, math, multiprocessing as mp, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
-import random, urllib.error, urllib.parse, urllib.request
+import base64, hmac, importlib, importlib.util, json, math, multiprocessing as mp, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
+import random, signal, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -168,14 +168,16 @@ def download(path):
 
 def work():
     node = os.getenv("NODE") or socket.gethostname(); tmp = Path(tempfile.mkdtemp())
-    info = dict(node=node, slots=0, gpu=gpu_name(), device="SETUP", setup="", eta=None, mbps=0, ai="준비 중" if AI else "", song="", speed=0, ram=round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30, 1), home=bool(os.getenv("AFTER_BRAIN")), prog={}); held = set(); done = [0]; ctx = mp.get_context("spawn"); up = ThreadPoolExecutor(SLOTS * 2)
+    info = dict(node=node, slots=0, gpu=gpu_name(), device="SETUP", setup="", eta=None, mbps=0, ai="준비 중" if AI else "", song="", speed=0, ram=round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30, 1), home=bool(os.getenv("HOME_NODE")), boss=bool(os.getenv("HOME_NODE")) and AI, prog={}); lead = dict(on=False, ready=False); held = set(); done = [0]; ctx = mp.get_context("spawn"); up = ThreadPoolExecutor(SLOTS * 2)
 
     def beat():
         quiet = 0
         while True:
             try:
                 info["setup"] = "" if installed("3d") and installed("ai") else (Path(SETUP) / "note").read_text().strip() if (Path(SETUP) / "note").exists() else "설치 준비 중"
-                if call("/api/beat", dict(info, stats=gpu_stats(), held=[list(x) for x in list(held)])).get("song") and not info["song"]:
+                got = call("/api/beat", dict(info, stats=gpu_stats(), held=[list(x) for x in list(held)])); info["boss"] = bool(got.get("boss"))
+                if info["boss"] and not lead["on"]: lead.update(on=True, ready=False); threading.Thread(target=direct, daemon=True).start()
+                if got.get("song") and not info["song"]:
                     info["song"] = "준비 중"; threading.Thread(target=learn, daemon=True).start()
                 quiet = 0
             except NET as e:
@@ -183,26 +185,43 @@ def work():
                 quiet += 1
             time.sleep(2)
 
+    def direct():                           # 장면 구성 담당으로 뽑히면 언어 모델을 띄우고, 조정자와 말을 주고받는다
+        import ai
+        conn, child = ctx.Pipe(); p = ctx.Process(target=ai.director, args=(child,), daemon=True); p.start(); child.close(); last = 0; out = []
+        while info["boss"]:
+            try:
+                while conn.poll(0 if out else .5):
+                    m = conn.recv()
+                    if m[0] == "say" and out and out[-1][0] == "say": out.pop()
+                    if m[0] == "ready": lead["ready"] = True
+                    out.append([m[0], m[1], [base64.b64encode(x).decode() for x in m[2]]] if m[0] == "plan" else list(m))
+            except (EOFError, OSError): out.append(["dead"])
+            try: got = call("/api/lead", dict(node=node, last=last, says=out)); dead = ["dead"] in out; out = []
+            except NET: time.sleep(2); continue
+            if dead: break
+            try:
+                for last, ask in got["asks"]: conn.send(tuple(ask) if isinstance(ask, list) else ask)
+            except OSError: pass
+        try: os.killpg(p.pid, signal.SIGKILL)                              # 언어 모델 서버까지 함께 끈다
+        except OSError: p.kill()
+        p.join(); conn.close(); lead["ready"] = False; time.sleep(5); lead["on"] = False
+
     def prepare():                          # 영상 모델은 뒤에서 받는다. 그동안에도 3D 장면 렌더는 할 수 있다
         see = pace()
         def tell(text, have=None, whole=None):
+            while info["boss"] and not lead["ready"]: info.update(ai="장면 구성 AI 다음 순서", eta=None); time.sleep(1)      # 담당이면 언어 모델부터 받는다
             info["ai"] = text
             if have is not None: info.update(see(have, whole)); info["speed"] = max(info["speed"], info["mbps"] / 8)
-        while os.getenv("AFTER_BRAIN"):                                    # 조정자는 언어 모델부터 받는다
-            try:
-                if json.loads(download("/api/state"))["ai"]["ready"]: break
-            except NET: pass
-            info["ai"] = "장면 구성 AI 다음 순서"; time.sleep(3)
         try:
             import ai; ai.fetch("work", tell); info.update(eta=0, ai="AI 라이브러리 설치 마무리 중")
             while not installed("ai"): time.sleep(1)
             info["song"] = "ready" if ai.has_song() and info["ram"] >= 15 else info["song"]; info["ai"] = "ready"
         except Exception as e: info["ai"] = f"실패: {str(e)[:150]}"; print("영상 모델 준비 실패:", e, flush=True)
 
-    def heat():                             # 쉬는 동안 영상 모델을 RAM에 올려 둔다. 조정자는 언어 모델이 RAM을 쓰므로 뺀다
+    def heat():                             # 쉬는 동안 영상 모델을 RAM에 올려 둔다. 장면 구성 담당은 언어 모델이 RAM을 쓰므로 뺀다
         while True:
             time.sleep(5)
-            if info["ai"] == "ready" and not held and not os.getenv("AFTER_BRAIN"):
+            if info["ai"] == "ready" and not held and not info["boss"]:
                 t0 = time.time(); ai = __import__("ai"); ai.preload(); print(f"영상 모델 예열 {time.time() - t0:.0f}초", flush=True)
                 was = done[0]
                 while done[0] == was: time.sleep(2)
@@ -248,9 +267,9 @@ def work():
                     if not checked and installed("3d") and (not slot or info["device"] != "SETUP"):      # 설치가 끝나면 렌더러를 띄워 GPU를 확인한다
                         checked = True; switch_to = "scene"; switch("scene")
                         if slot and info["device"] == "CPU": switch(None); return      # CPU는 겹쳐 돌려도 이득이 없다
-                    try: t = call("/api/claim", dict(node=node, slot=slot, home=bool(os.getenv("AFTER_BRAIN"))))
+                    try: t = call("/api/claim", dict(node=node, slot=slot))
                     except NET: t = None; time.sleep(2); continue
-                    if "prep" in t: switch_to = "clip" if slot == 0 and info["ai"] == "ready" and not (t["prep"] == "plan" and os.getenv("AFTER_BRAIN")) else None; t = None; switch(switch_to); time.sleep(1); continue
+                    if "prep" in t: switch_to = "clip" if slot == 0 and info["ai"] == "ready" and not (t["prep"] == "plan" and info["boss"]) else None; t = None; switch(switch_to); time.sleep(1); continue
                     if "i" not in t: t = None; time.sleep(.5); continue
                     held.add((t["job"], t["i"])); embed = None
                     if t["kind"] == "prompt":
@@ -276,7 +295,6 @@ def work():
                 time.sleep(5)
 
     threading.Thread(target=beat, daemon=True).start()
-    # 조정자에서는 장면을 구성하는 동안 GPU와 RAM을 언어 모델에 비워 준다(위 AFTER_BRAIN 조건)
     if AI: threading.Thread(target=prepare, daemon=True).start(); threading.Thread(target=heat, daemon=True).start()
     lanes = [threading.Thread(target=lane, args=(k,)) for k in range(SLOTS)]
     for x in lanes: x.start()
@@ -290,25 +308,35 @@ try: history = json.loads((OUT / "history.json").read_text())
 except (OSError, ValueError): history = []
 
 
-brain = dict(conn=None, ready=False, warm=False, idle=0.0, song=None, eta=None, mbps=0, note="준비 중" if AI else "")        # 장면을 구성하는 AI
+# 장면을 구성하는 AI. 조정자의 GPU에서 시작하고, 회선이 훨씬 빠른 작업자가 있으면 그 노드로 옮긴다
+HOME = os.getenv("NODE") or socket.gethostname()
+brain = dict(host=HOME, moved=False, asks=[], n=0, see=pace(), ready=False, warm=False, idle=0.0, song=None, eta=None, mbps=0, note="준비 중" if AI else "")
 
 
-def think():                                # 장면 구성 프로세스를 띄우고 상태를 받아 적는다
-    import ai
-    see = pace()
-    while True:
-        conn, child = mp.get_context("spawn").Pipe(); p = mp.get_context("spawn").Process(target=ai.director, args=(child,), daemon=True); p.start(); child.close()
-        try:
-            while True:
-                m = conn.recv()
-                if m[0] == "say":
-                    brain["note"] = m[1]
-                    if m[2] is not None: brain.update(see(m[2], m[3]))
-                elif m[0] == "ready": brain.update(conn=conn, ready=True, warm=False, note="", eta=0)
-                elif m[0] in ("warm", "cool"): brain["warm"] = m[0] == "warm"
-                else: planned(m); brain["warm"] = False
-        except (EOFError, OSError):
-            planned(("err", "장면 구성 AI가 멈췄습니다. 다시 준비하고 있습니다")); brain.update(conn=None, ready=False, note="다시 준비하는 중"); time.sleep(10)
+def ask(x): brain["n"] += 1; brain["asks"].append((brain["n"], x))
+
+
+def appoint(name, note):
+    print(f"장면 구성 담당: {name}", flush=True); brain.update(host=name, asks=[], see=pace(), ready=False, warm=False, eta=None, mbps=0, note=note)
+
+
+def elect(name):                            # 언어 모델과 문장 인코더 13.4GB를 누가 받는 편이 빠른지 한 번만 따진다
+    n = nodes[name]
+    if brain["ready"] or brain["moved"] or name == brain["host"] or not brain["eta"] or n["speed"] <= 0 or n["ram"] < 15: return
+    if 13.4e3 / n["speed"] * 1.5 + 60 < brain["eta"]: brain["moved"] = True; appoint(name, "회선이 빠른 노드로 옮기는 중")
+
+
+def leading(b):                             # 담당 노드가 하는 말을 받아 적고, 시킬 일을 돌려준다
+    if b["node"] != brain["host"]: return {"asks": []}
+    for m in b["says"]:
+        if m[0] == "say":
+            brain["note"] = str(m[1])[:200]
+            if m[2] is not None: brain.update(brain["see"](float(m[2]), float(m[3])))
+        elif m[0] == "ready": brain.update(ready=True, warm=False, note="", eta=0)
+        elif m[0] in ("warm", "cool"): brain["warm"] = m[0] == "warm"
+        elif m[0] == "dead": planned(("err", "장면 구성 AI가 멈췄습니다. 다시 준비하고 있습니다")); appoint(brain["host"], "다시 준비하는 중")
+        else: planned((m[0], m[1], [base64.b64decode(x) for x in m[2]]) if m[0] == "plan" else m); brain["warm"] = False
+    with lock: brain["asks"] = [x for x in brain["asks"] if x[0] > int(b["last"])]; return {"asks": brain["asks"]}
 
 
 def busy(): return job is not None and job["state"] in ("plan", "run", "merge")
@@ -325,9 +353,10 @@ def rest():                                 # 예약한 영상을 시작한다. 
             b, wish = wish, None
             try: start(b)
             except ValueError as e: print("예약한 영상을 시작하지 못함:", e, flush=True)
+        if brain["host"] != HOME and time.time() - nodes[brain["host"]]["seen"] > 90: planned(("err", "장면을 구성하던 노드가 끊겼습니다. 다시 준비하고 있습니다")); appoint(HOME, "다시 준비하는 중")
         with lock:
             if busy(): brain["idle"] = time.time()
-            if brain["ready"] and not brain["warm"] and time.time() - brain["idle"] > 4 and not busy(): brain["warm"] = True; brain["conn"].send("warm")
+            if brain["ready"] and not brain["warm"] and time.time() - brain["idle"] > 4 and not busy(): brain["warm"] = True; ask("warm")
 
 
 def planned(m):
@@ -367,22 +396,23 @@ def beat(b):
         n.update(song=str(b.get("song", ""))[:200], setup=str(b.get("setup", ""))[:100], eta=None if b.get("eta") is None else float(b["eta"]), mbps=int(b.get("mbps", 0)))
         n.update(ram=float(b.get("ram", 0)), speed=float(b.get("speed", 0)), home=bool(b.get("home")))
         if time.time() - BORN > 40 and not alive(brain["song"]) and not any(x.get("song") == "ready" and alive(k) for k, x in nodes.items()):      # RAM이 넉넉하고 회선이 가장 빠른 작업자
-            brain["song"] = max((k for k, x in nodes.items() if alive(k) and x["ai"] == "ready" and not x.get("home") and x.get("ram", 0) >= 15), key=lambda k: nodes[k]["speed"], default=None)
+            brain["song"] = max((k for k, x in nodes.items() if alive(k) and x["ai"] == "ready" and k != brain["host"] and x.get("ram", 0) >= 15), key=lambda k: nodes[k]["speed"], default=None)
+        elect(str(b["node"])[:80])
         if job and job["state"] == "run":                       # 배정 응답이 통신 중에 사라지면 노드는 받은 줄 모른다: 10초 뒤 회수
             held = {i for j, i in b.get("held", []) if j == job["id"]}
             for i, f in enumerate(job["list"]):
                 if f["s"] == "busy" and f["name"] == str(b["node"])[:80] and i not in held and time.time() - job["t0"] - f["t"] > 10:
                     f.clear(); f["s"] = "wait"; job["redo"] += 1
-    return {"song": brain["song"] == str(b["node"])[:80]}
+    return {"song": brain["song"] == str(b["node"])[:80], "boss": AI and brain["host"] == str(b["node"])[:80]}
 
 
 def claim(b):
     name, now = str(b["node"])[:80], time.time()
     with lock:
         if name not in nodes: return {}
-        if not job: return {"prep": "plan"} if b.get("home") and brain["warm"] else {}
+        if not job: return {"prep": "plan"} if name == brain["host"] and brain["warm"] else {}
         clip = job["kind"] == "prompt"
-        if b.get("home") and brain["warm"]: nodes[name]["seen"] = now; return {"prep": "plan"}       # 조정자의 GPU는 언어 모델이 쓰는 중
+        if name == brain["host"] and brain["warm"]: nodes[name]["seen"] = now; return {"prep": "plan"}       # 담당 노드의 GPU는 언어 모델이 쓰는 중
         if clip and job["state"] in ("plan", "run") and (int(b["slot"]) or job["state"] == "plan" or nodes[name]["ai"] != "ready"): nodes[name]["seen"] = now; return {"prep": job["state"]}
         if clip and not int(b["slot"]) and job["music"] == "wait" and job["state"] in ("run", "done") and nodes[name]["song"] == "ready" and not alive(job.get("tuner")):
             if not any(f["s"] == "wait" for f in job["list"]) or (name not in job["team"] and sum(alive(x) for x in job["team"]) >= job["nodes"]):      # 맡을 장면이 없으면 음악을 만든다
@@ -488,8 +518,8 @@ def start(b):
         fr = lim("frames", 1, 480)
         job = dict(id=int(time.time() * 1000), frames=fr, w=lim("w", 160, 1920) // 2 * 2, h=lim("h", 90, 1080) // 2 * 2, spp=lim("spp", 1, 1024),
                    quality=b["quality"], nodes=lim("nodes", 1, 64), team=[], redo=0, last=None, fail=0, rev=0, kind=kind, t0=time.time(), state="plan" if extra else "run", **extra, list=[dict(s="wait") for _ in range(fr)])
-        if extra: brain["conn"].send((extra["text"], fr)); brain["warm"] = True
-        elif brain["warm"]: brain["conn"].send("cool")
+        if extra: ask((extra["text"], fr)); brain["warm"] = True
+        elif brain["warm"]: ask("cool")
     return {}
 
 
@@ -497,7 +527,7 @@ def again(b):                               # 마음에 안 드는 장면 하나
     with lock:
         if not job or job["kind"] != "prompt" or job["state"] != "done": raise ValueError("완성된 뒤에 다시 만들 수 있습니다")
         i = int(b["i"]); f = job["list"][i]; f.clear(); f["s"] = "wait"; job["shots"][i]["seed"] = random.randrange(2**31)
-        if brain["warm"]: brain["conn"].send("cool")
+        if brain["warm"]: ask("cool")
         job.update(state="run", again=True, fail=0, team=[], t0=time.time() - job["span"], t1=time.time())
     return {}
 
@@ -521,7 +551,7 @@ def state():
             j = {k: job.get(k) for k in ("id", "frames", "w", "h", "spp", "quality", "state", "wall", "merge", "error", "redo", "last", "kind", "rev", "text", "title", "shots", "plan", "again", "music", "sound", "fix")}
             j["list"] = [[f["s"], f.get("n", 0), f.get("slot", 0), round(f.get("t", 0), 2), round(f.get("sec", 0), 2), round(f.get("end", 0), 2)] for f in job["list"]]
             j["tuner"] = nodes[job["tuner"]]["id"] if job.get("tuner") in nodes else 0; live = job["state"] in ("plan", "run", "merge"); j["elapsed"] = time.time() - (job["t1"] if job.get("again") else job["t0"]) if live else job.get("wall") or 0; j["span"] = time.time() - job["t0"] if live else job.get("span") or j["elapsed"]; j["team"] = len(job["team"])
-        return dict(nodes=ns, job=j, history=history[-12:], auth=bool(TOKEN), wish=wish and dict(text=wish["text"]), ai=dict(on=AI, ready=brain["ready"], note=brain["note"], eta=brain["eta"], mbps=brain["mbps"], song=any(n.get("song") == "ready" and alive(x) for x, n in nodes.items())))
+        return dict(nodes=ns, job=j, history=history[-12:], auth=bool(TOKEN), wish=wish and dict(text=wish["text"]), ai=dict(on=AI, ready=brain["ready"], note=brain["note"], eta=brain["eta"], mbps=brain["mbps"], host=nodes.get(brain["host"], {}).get("id"), song=any(n.get("song") == "ready" and alive(x) for x, n in nodes.items())))
 
 
 class Web(BaseHTTPRequestHandler):
@@ -556,7 +586,7 @@ class Web(BaseHTTPRequestHandler):
         if not hmac.compare_digest(self.headers.get("X-Token", "").encode("utf-8", "replace"), TOKEN.encode()):
             return self.reply({"error": "FARM_TOKEN이 다릅니다"}, code=403)
         u = urllib.parse.urlparse(self.path)
-        todo = {"/api/claim": claim, "/api/beat": beat, "/api/giveup": giveup, "/api/start": start, "/api/stop": stop, "/api/cancel": cancel, "/api/again": again}.get(u.path)
+        todo = {"/api/claim": claim, "/api/beat": beat, "/api/lead": leading, "/api/giveup": giveup, "/api/start": start, "/api/stop": stop, "/api/cancel": cancel, "/api/again": again}.get(u.path)
         try:
             if todo: return self.reply(todo(json.loads(body)))
             if u.path == "/api/music": tuned(urllib.parse.parse_qs(u.query), body); return self.reply({})
@@ -637,11 +667,11 @@ function meter(k,v,p,c){const m=el("div","m"),u=el("u"),i=el("i");i.style.width=
 const mins=x=>x==null?"계산 중":x<60?"1분 미만":"약 "+Math.ceil(x/60)+"분";
 function ready(live,clips){const w=S.nodes.filter(n=>n.alive&&!n.home),d3=live.filter(n=>n.usable).length,ai=S.ai,go=ai.ready&&clips.length,row=(k,ok,t)=>{const e=$(k);e.className=ok?"ok":"";e.querySelector("small").textContent=t};
  const done=go&&w.length&&S.nodes.filter(n=>n.alive).every(n=>n.ai=="ready"||n.ai.startsWith("실패"));$("ready").hidden=!ai.on||!!done;if(!ai.on||done)return;
- const es=live.filter(n=>!n.home&&n.eta!=null).map(n=>n.eta),first=clips.length?0:es.length?Math.min(...es):null,left=ai.ready?first:ai.eta==null||first==null?null:Math.max(ai.eta,first);
+ const es=live.filter(n=>n.eta!=null).map(n=>n.eta),first=clips.length?0:es.length?Math.min(...es):null,left=ai.ready?first:ai.eta==null||first==null?null:Math.max(ai.eta,first);
  $("eta").textContent=go?"지금 영상을 만들 수 있습니다":"첫 영상 시작까지 "+mins(left);
  row("r1",w.length,w.length?`${w.length}대 연결됨`:"아래 명령을 작업자 워크로드의 컨테이너 명령에 붙여 넣으세요. 내 주소가 이미 들어 있습니다");$("cmd").hidden=!!w.length;
  row("r2",d3,d3?`노드 ${d3}대에서 지금 쓸 수 있습니다`:(live.find(n=>n.setup)||{}).setup||"노드를 기다리는 중");
- const lag=!ai.ready&&ai.eta>1200&&(clips.length||es.some(x=>x<ai.eta/2));row("r3",ai.ready,ai.ready?"준비됨":ai.note+(ai.eta?` · ${mins(ai.eta)} 남음`:"")+(lag?`. 조정자 회선이 작업자보다 느립니다(${ai.mbps}Mbps). 조정자 워크로드만 중지하고 다시 배포하면 더 빠른 노드를 받을 수도 있습니다. 주소와 작업자는 그대로 쓰면 되고, 예약만 다시 합니다`:""));$("r3").querySelector("small").classList.toggle("warn",!!lag);
+ row("r3",ai.ready,(ai.ready?"준비됨":ai.note+(ai.eta?` · ${mins(ai.eta)} 남음`:""))+(ai.host?` · 노드 ${ai.host}`:""));
  const slow=live.filter(n=>!n.home&&n.ai!="ready"&&n.mbps&&n.eta>1500);row("r4",clips.length,(clips.length?`${clips.length}대 준비됨. 나머지는 준비되는 대로 합류합니다`:"준비된 노드부터 먼저 시작합니다")+(slow.length&&!clips.length&&slow.length==w.length?`. 작업자 회선이 느립니다(${Math.max(...slow.map(n=>n.mbps))}Mbps). 작업자 워크로드를 중지하고 다시 배포하면 더 빠른 노드를 받을 수도 있습니다`:""));$("r4").querySelector("small").classList.toggle("warn",slow.length==w.length&&!!w.length&&!clips.length)}
 $("cmd").querySelector("code").textContent=`bash -c "until timeout 30 python -c 'import sys, urllib.request as u; u.urlretrieve(*sys.argv[1:])' __SOURCE__/start.sh start.sh; do sleep 5; done; bash start.sh work ${location.origin}"`;
 $("cmd").querySelector("button").onclick=async e=>{const t=$("cmd").querySelector("code"),b=e.target;try{await navigator.clipboard.writeText(t.textContent);b.textContent="복사됨"}catch(_){getSelection().selectAllChildren(t);b.textContent="Ctrl+C로 복사"}setTimeout(()=>b.textContent="명령 복사",2000)};
@@ -653,7 +683,7 @@ function draw(){const j=S.job,off=n=>n.device=="CPU"&&!n.usable,live=S.nodes.fil
  all(".count").forEach((s,k)=>{const v=s.value,most=k?live.filter(n=>n.usable).length:aiOK;if(s.options.length!=most+1){s.replaceChildren(...[64,...Array.from({length:most},(_,i)=>i+1)].map(x=>{const o=el("option",0,x==64?"모두":x+"대");o.value=x;return o}));s.value=v&&+v<=most?v:64}});
  all(".go").forEach((b,k)=>{b.disabled=k?run||!live.some(n=>n.usable):!!S.wish;b.textContent=k?run?"만드는 중":"렌더 시작":run||!(S.ai.ready&&aiOK)?"영상 예약하기":"영상 만들기"});all(".stop").forEach(b=>b.hidden=!(j&&(j.state=="run"||j.state=="plan")));
  $("nodes").replaceChildren(...(S.nodes.length?S.nodes:[]).map(n=>{const d=el("div","n"+(n.alive&&!off(n)?"":" off")),h=el("header"),o=el("i","dot"),c=col(n.id),mine=j?j.list.filter(f=>f[1]==n.id&&f[0]=="done"):[],end=Math.max(0,...mine.map(f=>f[5]));o.style.background=c;d.title=n.name+(n.note?"\n"+n.note:"");
-  d.title+=`\nRAM ${n.ram}GB`;h.append(o,`노드 ${n.id}`,el("small",0,!n.alive?"연결 끊김":off(n)?"GPU 인식 실패 · 작업에서 제외":`${n.gpu.replace("NVIDIA GeForce ","")}${n.home?" · 조정자":""}`));d.append(h);if(n.stats){const[u,m,t,k,w]=n.stats;d.append(meter("GPU",`${u}% · ${Math.round(w)}W`,u,c),meter("VRAM",`${(m/1024).toFixed(1)}/${Math.round(t/1024)}GB`,m/t*100,c))}
+  d.title+=`\nRAM ${n.ram}GB`;h.append(o,`노드 ${n.id}`,el("small",0,!n.alive?"연결 끊김":off(n)?"GPU 인식 실패 · 작업에서 제외":`${n.gpu.replace("NVIDIA GeForce ","")}${n.home?" · 조정자":""}${S.ai.on&&n.id==S.ai.host&&!n.home?" · 장면 구성":""}`));d.append(h);if(n.stats){const[u,m,t,k,w]=n.stats;d.append(meter("GPU",`${u}% · ${Math.round(w)}W`,u,c),meter("VRAM",`${(m/1024).toFixed(1)}/${Math.round(t/1024)}GB`,m/t*100,c))}
   if(n.alive&&n.setup)d.append(el("small",0,n.setup));if(n.alive&&n.ai&&n.ai!="ready")d.append(el("small",0,`${n.ai}${n.eta?` · ${n.mbps}Mbps · ${mins(n.eta)} 남음`:""}`));if(n.alive&&n.song&&n.song!="ready")d.append(el("small",0,n.song));
   d.append(meter("완료",mine.length?j.kind=="prompt"?`${mine.length}장면`:`${mine.length}장 · ${(end/mine.length).toFixed(2)}초`:"0",j?mine.length/j.frames*100:0,c));return d}));
  if(!S.nodes.length)$("nodes").textContent="노드가 준비되는 중입니다";
@@ -684,7 +714,7 @@ if __name__ == "__main__":
     if not TOKEN: print("주의: FARM_TOKEN이 없어 주소를 아는 누구나 렌더를 시작할 수 있습니다", flush=True)
     if mode == "work": work()
     elif mode == "serve":
-        subprocess.Popen([sys.executable, __file__, "work"], env={**os.environ, "COORDINATOR": f"http://127.0.0.1:{PORT}", "AFTER_BRAIN": "1" if AI else ""})  # 조정자의 GPU도 함께 렌더
-        if AI: threading.Thread(target=think, daemon=True).start(); threading.Thread(target=rest, daemon=True).start()
+        subprocess.Popen([sys.executable, __file__, "work"], env={**os.environ, "COORDINATOR": f"http://127.0.0.1:{PORT}", "HOME_NODE": "1"})  # 조정자의 GPU도 함께 렌더
+        if AI: threading.Thread(target=rest, daemon=True).start()
         print(f"조정자 시작: 포트 {PORT}", flush=True); ThreadingHTTPServer(("0.0.0.0", PORT), Web).serve_forever()
     else: raise SystemExit(__doc__)

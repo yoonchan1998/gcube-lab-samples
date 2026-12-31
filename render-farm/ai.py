@@ -506,6 +506,7 @@ def wait_gpu(limit=1500, seconds=40):
 def director(conn):
     """받는 말: (요청, 장면 수). 돌려주는 말: ('say', 상태) / ('ready',) / ('plan', 콘티, 인코딩 목록) / ('err', 이유)"""
     import io
+    os.setsid()                             # 언어 모델 서버와 한 묶음으로 두어 함께 끌 수 있게 한다
     say = lambda s, have=None, whole=None: conn.send(("say", s, have, whole))
     try:
         start_llm(say); fetch("direct", say, RUNNER + WEIGHTS, RUNNER + WEIGHTS + ENCODER); say("AI 라이브러리 설치 마무리 중")
